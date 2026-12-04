@@ -70,7 +70,7 @@ On the AGX Orin, one view per camera with background alignment, a frame takes ~1
 
 | stage                                               | ms  |
 | --------------------------------------------------- | --- |
-| JPEG decode (half size)                             | 25  |
+| JPEG decode (half size, a thread per camera)        | 7   |
 | ZipDepth, 6 views, TensorRT FP16 (PyTorch FP16: 33) | 16  |
 | reference + alignment                               | 11  |
 | obstacle points                                     | 13  |
