@@ -47,6 +47,20 @@ Python package `rammp_fisheye_depth`. Offline from a bag for now; the ROS node c
 `mounts_node.py` publishes a calibration's mounts on `/tf_static` (`base_link → fisheye_*`) for trying it out.
 A deployment publishes them from `transforms/cameras.yaml` instead.
 
+## Live (ROS 2)
+
+`python3 -m rammp_fisheye_depth.node --ros-args -p calibration:=<calibration.json> -p zipdepth:=<checkpoint> -p masks:=<dir> -p robot:=<robot config> [-p self_map:=<self_map.npz>] [-p rate:=2.0]` subscribes to the six
+`/<camera>/image_raw/compressed` topics and publishes, in `base_link`:
+
+- `/fisheye_depth/surround/compressed`: the surround view with the zone;
+- `/fisheye_depth/zone`: the zone edge as a marker coloured by distance;
+- `/fisheye_depth/obstacles`: the obstacle points;
+- `/fisheye_depth/<camera>/depth/compressed`: each central view beside its depth;
+- `/fisheye_depth/nearest` and `/fisheye_depth/clearance`.
+
+Without `self_map`, it learns one while `/base/odom` shows the robot moving, and saves it on exit. ZipDepth runs all
+18 views in one batch. On this workstation a frame takes ~255 ms with one refinement sweep (`sweeps:=1`).
+
 ## Offline
 
 ```bash

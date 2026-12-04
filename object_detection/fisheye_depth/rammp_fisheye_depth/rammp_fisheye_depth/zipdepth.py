@@ -27,3 +27,27 @@ class ZipDepth:
     def __call__(self, bgr):
         """BGR uint8 view -> (H, W) float32 relative inverse depth (larger = nearer)."""
         return np.asarray(self.net.infer_image(bgr), np.float32)
+
+    def batch(self, bgrs):
+        """Several BGR uint8 views of one size -> (N, H, W) float32, in one forward pass."""
+        import torch
+
+        m = self.net
+        x = torch.from_numpy(np.stack(bgrs)[..., ::-1].copy()).to(
+            m.device
+        )  # RGB, (N, H, W, 3)
+        x = (
+            x.permute(0, 3, 1, 2)
+            .to(m.dtype)
+            .div_(255.0)
+            .contiguous(memory_format=torch.channels_last)
+        )
+        with torch.no_grad():
+            d = m.model(x)
+        if d.dim() == 4:
+            d = d[:, 0]
+        if d.shape[-2:] != x.shape[-2:]:
+            d = torch.nn.functional.interpolate(
+                d[:, None], x.shape[-2:], mode="bilinear", align_corners=True
+            )[:, 0]
+        return d.float().cpu().numpy()
