@@ -54,6 +54,14 @@ class Pipeline:
             masks=bev_masks if bev_masks is not None else self.masks,
         )
 
+    def central_views(self):
+        """Each camera's middle view (the one shown per camera)."""
+        out = {}
+        for c in {v.camera for v in self.views}:
+            vs = [v for v in self.views if v.camera == c]
+            out[c] = vs[len(vs) // 2]
+        return out
+
     def reference_view(self):
         """The reference camera's central view (the one the floor fallback fits)."""
         mid = len([v for v in self.views if v.camera == self.ref_cam]) // 2
@@ -65,6 +73,9 @@ class Pipeline:
         """images {camera: BGR fisheye} -> ({view: metric depth}, {view: keep}, {view: BGR view}, info).
         reference {view name: metric depth map}; None = the reference camera's central view fitted to the
         floor (a stand-in until a metric sensor is wired in)."""
+        import time
+
+        t0 = time.perf_counter()
         vimg, keep, rel = {}, {}, {}
         for v in self.views:
             if v.camera not in images:
@@ -73,12 +84,14 @@ class Pipeline:
                 images[v.camera], v, self.masks.get(v.camera)
             )
         names = list(vimg)
+        t1 = time.perf_counter()
         if hasattr(self.net, "batch"):  # one forward pass for every view
             rel = dict(
                 zip(names, self.net.batch([vimg[n] for n in names]), strict=True)
             )
         else:
             rel = {n: self.net(vimg[n]) for n in names}
+        t2 = time.perf_counter()
         info = {}
         if reference is None:
             rv = self.reference_view()
@@ -93,8 +106,16 @@ class Pipeline:
             z, ab, frac = got
             reference = {rv.name: z}
             info["reference"] = (rv.name, ab, frac)
+        t3 = time.perf_counter()
         depth, params, links = self.aligner.align(rel, vimg, keep, reference)
         info["links"] = links
+        t4 = time.perf_counter()
+        info["timing"] = {
+            "views": t1 - t0,
+            "network": t2 - t1,
+            "reference": t3 - t2,
+            "align": t4 - t3,
+        }
         return depth, keep, vimg, info
 
     def measure(self, images, reference=None):
@@ -104,14 +125,21 @@ class Pipeline:
             from concurrent.futures import ThreadPoolExecutor
 
             self._pool = ThreadPoolExecutor(1)
+        import time
+
         floor_job = self._pool.submit(self.floor.render, images)
         depth, keep, vimg, info = self.depth(images, reference)
+        t0 = time.perf_counter()
         pts = [
             points_base(v, depth[v.name], keep[v.name], floor_z=self.floor_z)
             for v in self.views
             if v.name in depth
         ]
+        t1 = time.perf_counter()
         floor, wsum = floor_job.result()
+        info.setdefault("timing", {}).update(
+            points=t1 - t0, surround_wait=time.perf_counter() - t1
+        )
         return {
             "depth": depth,
             "keep": keep,

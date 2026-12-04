@@ -14,7 +14,8 @@ Publishes, all in base_link:
 
 Parameters: calibration (calibration.json), zipdepth (checkpoint), masks / bev_masks (folders of <camera>.png),
 robot (rammp-deployments robot config: the outline), self_map (.npz; empty = learn it while /base/odom shows
-the robot moving), rate, sweeps, reference_camera, image_topic (with {name}), publish_views.
+the robot moving), rate, views (per camera: 1, 2 or 3; fewer is faster), sweeps, reference_camera,
+image_topic (with {name}), publish_views. Every 20 frames it logs ms per frame and per stage.
 The reference is the floor fit of reference_camera's central view until the scene camera's depth is wired in.
 """
 
@@ -23,6 +24,11 @@ import threading
 import time
 
 import numpy as np
+
+# views per camera -> (yaws about the fisheye's axis, deg; horizontal field of view, deg). Fewer views is
+# faster: the alignment and most of the frame scale with the view count. With one view per camera the views
+# barely overlap, so each is scaled by its own floor where nothing links it.
+VIEWS = {1: ((0.0,), 120.0), 2: ((-40.0, 40.0), 110.0), 3: ((-50.0, 0.0, 50.0), 100.0)}
 
 CAMERAS = [
     "fisheye_front_left",
@@ -64,7 +70,8 @@ def main():  # noqa: C901 - one node, laid out in order
             "robot": "",
             "self_map": "",
             "rate": 5.0,
-            "sweeps": 1,
+            "sweeps": 0,
+            "views": 1,
             "reference_camera": "fisheye_front_left",
             "fp16": True,
             "image_topic": "/{name}/image_raw/compressed",
@@ -200,10 +207,12 @@ def main():  # noqa: C901 - one node, laid out in order
         if max(stamps) - min(stamps) > p["max_skew"]:
             return  # a camera is behind; the next tick has a matching set
         t0 = time.monotonic()
+        t_dec0 = time.monotonic()
         images = {
             c: cv2.imdecode(np.frombuffer(bytes(m.data), np.uint8), cv2.IMREAD_COLOR)
             for c, (_, m) in got.items()
         }
+        t_dec = time.monotonic() - t_dec0
         if state["pipe"] is None:
             h, w = images[CAMERAS[0]].shape[:2]
             cams = load_calibration(p["calibration"], size=(w, h))
@@ -231,6 +240,8 @@ def main():  # noqa: C901 - one node, laid out in order
                 res=p["res"],
                 bev_masks=bevm,
                 sweeps=p["sweeps"],
+                yaws=VIEWS[p["views"]][0],
+                hfov=VIEWS[p["views"]][1],
             )
             log.info(f"pipeline for {w}x{h} images, {len(state['pipe'].views)} views")
         pipe = state["pipe"]
@@ -261,8 +272,8 @@ def main():  # noqa: C901 - one node, laid out in order
         if p[
             "publish_views"
         ]:  # each camera's central view: its depth, and the upright image it came from
-            for v in pipe.views:
-                if v.index == 1 and v.camera in pub_cam:
+            for v in pipe.central_views().values():
+                if v.camera in pub_cam:
                     m = jpeg(header, depth_colour(meas, v, (v.width, v.height)), 85)
                     if m:
                         pub_cam[v.camera].publish(m)
@@ -271,6 +282,11 @@ def main():  # noqa: C901 - one node, laid out in order
                         pub_vw[v.camera].publish(m)
         dt = time.monotonic() - t0
         state["t"].append(dt)
+        stages = state.setdefault("stages", {})
+        stages.setdefault("decode", []).append(t_dec)
+        for k, v in meas["info"].get("timing", {}).items():
+            stages.setdefault(k, []).append(v)
+        stages.setdefault("total", []).append(dt)
         state["n"] += 1
         if state["n"] % 20 == 0:
             t = np.array(state["t"][-20:])
@@ -278,6 +294,12 @@ def main():  # noqa: C901 - one node, laid out in order
                 f"{state['n']} frames: {1000 * t.mean():.0f} ms/frame ({1 / t.mean():.1f} Hz max), aligned "
                 f"{len(meas['depth'])}/{len(pipe.views)}, nearest {res['clearance'].min():.2f} m"
                 + (f", self-map {self_map.frames} moving frames" if learn_self else "")
+            )
+            log.info(
+                "stages (ms, last 20): "
+                + ", ".join(
+                    f"{k} {1000 * np.mean(v[-20:]):.0f}" for k, v in stages.items()
+                )
             )
 
     stop = threading.Event()

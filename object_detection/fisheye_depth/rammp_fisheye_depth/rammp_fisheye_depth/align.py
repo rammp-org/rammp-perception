@@ -97,9 +97,13 @@ class Aligner:
         floor_tol=0.15,
         floor_range=(0.4, 4.0),
         sweeps=3,
+        floor_only_min=0.4,
     ):
         import cv2
 
+        self.floor_only_min = (
+            floor_only_min  # inlier share for a view scaled by its floor alone
+        )
         self.link, self.floor_z, self.floor_tol, self.floor_range, self.sweeps = (
             link,
             floor_z,
@@ -328,7 +332,31 @@ class Aligner:
             ]
             cand = [c for c in cand if c[0] > 0]
             if not cand:
-                break
+                # nothing links the rest to aligned views: scale each by its own floor where it sees enough
+                if self.floor_z is None:
+                    break
+                done = False
+                for n in list(todo):
+                    got = floor_inliers(
+                        self.views[n],
+                        rel[n],
+                        keeps[n],
+                        self.floor_z,
+                        *self.floor_range,
+                        tol=self.floor_tol / 2,
+                    )
+                    if got is not None and got[2] >= self.floor_only_min:
+                        ab = (
+                            fit_affine(bilinear(rel[n], got[0]), 1.0 / got[1]) or got[3]
+                        )
+                        todo.remove(n)
+                        set_view(n, ab)
+                        info[n] = (len(got[1]), "floor only")
+                        done = True
+                if not done:
+                    break
+                tried.clear()
+                continue
             _, n = max(cand)
             ab, k, srcs = self._fit(n, rel, images, keeps, clean, feats, floors)
             if ab is None:
