@@ -44,8 +44,17 @@ class FloorProjector:
     """Per-fisheye lookup tables from the floor plane into each image, and the blend of all of them."""
 
     def __init__(
-        self, cams, grid, floor_z=-0.055, max_theta=75.0, sharp=3.0, masks=None
+        self,
+        cams,
+        grid,
+        floor_z=-0.055,
+        max_theta=75.0,
+        sharp=3.0,
+        masks=None,
+        device=None,
     ):
+        """device: a torch device ("cuda") to project and blend on the GPU (grid_sample); None = OpenCV on
+        the CPU. Same result either way."""
         import cv2
 
         self.grid, self.maps = grid, {}
@@ -77,11 +86,59 @@ class FloorProjector:
             for c, (_, _, w) in self.maps.items()
         }
         self.frames = 0
+        self.device, self.size = device, None
+        if device:
+            import torch
+
+            self.cams = list(self.maps)
+            self._w = torch.stack(
+                [torch.from_numpy(self.wnorm[c][..., 0]) for c in self.cams]
+            )[:, None].to(device)
+
+    def _gpu_grids(self, h, w):
+        """grid_sample grids for images of h x w (built once, on the first frame)."""
+        import torch
+
+        g = []
+        for c in self.cams:
+            mx, my, _ = self.maps[c]
+            g.append(np.stack([2 * mx / (w - 1) - 1, 2 * my / (h - 1) - 1], -1))
+        self._grid = (
+            torch.from_numpy(np.stack(g).astype(np.float32)).to(self.device).half()
+        )
+        self.size = (h, w)
+
+    def _render_gpu(self, images, ring, smooth, gain_every):
+        import torch
+
+        h, w = images[self.cams[0]].shape[:2]
+        if self.size != (h, w):
+            self._gpu_grids(h, w)
+        x = torch.from_numpy(np.stack([images[c] for c in self.cams])).to(self.device)
+        x = x.permute(0, 3, 1, 2).half()
+        warped = torch.nn.functional.grid_sample(
+            x, self._grid, mode="bilinear", padding_mode="zeros", align_corners=True
+        )  # (6, 3, n, n)
+        if self.frames % gain_every == 0:
+            small = (
+                warped.clamp(0, 255).to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
+            )
+            self._update_gains(
+                {c: small[k] for k, c in enumerate(self.cams)}, ring, smooth, step=4
+            )
+        self.frames += 1
+        g = torch.tensor([self.gain[c] for c in self.cams], device=self.device).view(
+            -1, 1, 1, 1
+        )
+        acc = (warped.float() * g * self._w).sum(0)  # (3, n, n)
+        return acc.permute(1, 2, 0).contiguous().cpu().numpy(), self.wsum
 
     def render(self, images, ring=(0.5, 2.5), smooth=0.7, gain_every=5):
         """Blended floor image (n, n, 3) float, and the total weight (n, n). Exposure is matched per camera
         from the floor where cameras overlap (one gain each, smoothed over time; refreshed every
         `gain_every` frames from a quarter-size copy: exposure changes slowly)."""
+        if self.device and all(c in images for c in self.maps):
+            return self._render_gpu(images, ring, smooth, gain_every)
         import cv2
 
         warped = {

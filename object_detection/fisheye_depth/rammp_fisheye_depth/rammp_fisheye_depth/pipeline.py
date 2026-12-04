@@ -29,6 +29,7 @@ class Pipeline:
         bev_masks=None,
         ignore=0.15,
         sweeps=3,
+        device=None,
     ):
         """masks: robot masks for depth (white = keep); bev_masks: for the surround view (default: masks).
         ignore: m around the outline where nothing counts as an obstacle (the robot's own frame, feet)."""
@@ -52,6 +53,7 @@ class Pipeline:
             self.grid,
             floor_z,
             masks=bev_masks if bev_masks is not None else self.masks,
+            device=device,
         )
 
     def central_views(self):
