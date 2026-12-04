@@ -94,14 +94,13 @@ def odometry(bag, topic="/base/odom"):
     return np.array(out).reshape(-1, 3)
 
 
-def view_tile(result, v, size=(208, 128)):
-    """One view and its aligned depth (turbo, 0-6 m), side by side."""
+def depth_colour(result, v, size=(208, 128), max_depth=6.0):
+    """A view's aligned depth as a turbo image (near = red, max_depth and beyond = blue; black = unknown)."""
     import cv2
 
-    im = cv2.resize(result["views"][v.name], size)
     z = result["depth"].get(v.name)
     if z is None:
-        d = np.zeros_like(im)
+        d = np.zeros((size[1], size[0], 3), np.uint8)
         cv2.putText(
             d,
             "not aligned",
@@ -111,15 +110,25 @@ def view_tile(result, v, size=(208, 128)):
             (200, 200, 200),
             1,
         )
-    else:
-        zz = cv2.resize(
-            np.nan_to_num(z, nan=0.0, posinf=0.0), size, interpolation=cv2.INTER_NEAREST
-        )
-        d = cv2.applyColorMap(
-            np.clip(255 * (1 - np.clip(zz, 0, 6) / 6), 0, 255).astype(np.uint8),
-            cv2.COLORMAP_TURBO,
-        )
-        d[zz <= 0] = 0
+        return d
+    zz = cv2.resize(
+        np.nan_to_num(z, nan=0.0, posinf=0.0), size, interpolation=cv2.INTER_NEAREST
+    )
+    d = cv2.applyColorMap(
+        np.clip(255 * (1 - np.clip(zz, 0, max_depth) / max_depth), 0, 255).astype(
+            np.uint8
+        ),
+        cv2.COLORMAP_TURBO,
+    )
+    d[zz <= 0] = 0
+    return d
+
+
+def view_tile(result, v, size=(208, 128)):
+    """One view and its aligned depth (turbo, 0-6 m), side by side."""
+    import cv2
+
+    im = cv2.resize(result["views"][v.name], size)
     cv2.putText(
         im,
         v.camera.removeprefix("fisheye_"),
@@ -129,7 +138,7 @@ def view_tile(result, v, size=(208, 128)):
         (255, 255, 0),
         1,
     )
-    return np.hstack([im, d])
+    return np.hstack([im, depth_colour(result, v, size)])
 
 
 def depth_strip(result, views, size=(208, 128)):

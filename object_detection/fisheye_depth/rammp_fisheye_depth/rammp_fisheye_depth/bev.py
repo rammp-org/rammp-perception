@@ -70,43 +70,46 @@ class FloorProjector:
                 )
             self.maps[name] = (mx, my, w.astype(np.float32))
         self.gain = {n: 1.0 for n in cams}
+        # the blend weights never change: normalised once, and the total kept for compose's alpha
+        self.wsum = sum(w for _, _, w in self.maps.values())
+        self.wnorm = {
+            c: (w / np.maximum(self.wsum, 1e-6))[..., None].astype(np.float32)
+            for c, (_, _, w) in self.maps.items()
+        }
+        self.frames = 0
 
-    def render(self, images, ring=(0.5, 2.5), smooth=0.7):
+    def render(self, images, ring=(0.5, 2.5), smooth=0.7, gain_every=5):
         """Blended floor image (n, n, 3) float, and the total weight (n, n). Exposure is matched per camera
-        from the floor where cameras overlap (one gain each, smoothed over time)."""
+        from the floor where cameras overlap (one gain each, smoothed over time; refreshed every
+        `gain_every` frames from a quarter-size copy: exposure changes slowly)."""
         import cv2
 
         warped = {
-            c: cv2.remap(images[c], mx, my, cv2.INTER_LINEAR, borderValue=0).astype(
-                np.float32
-            )
-            for c, (mx, my, w) in self.maps.items()
+            c: cv2.remap(images[c], mx, my, cv2.INTER_LINEAR, borderValue=0)
+            for c, (mx, my, _) in self.maps.items()
             if c in images
         }
-        self._update_gains(warped, ring, smooth)
-        acc, wsum = 0.0, 0.0
+        if self.frames % gain_every == 0:
+            self._update_gains(warped, ring, smooth, step=4)
+        self.frames += 1
+        acc = 0.0
         for c, im in warped.items():
-            w = self.maps[c][2]
-            acc = acc + im * self.gain[c] * w[..., None]
-            wsum = wsum + w
-        return acc / np.maximum(wsum, 1e-6)[..., None], wsum
+            acc = acc + im.astype(np.float32) * (self.gain[c] * self.wnorm[c])
+        return acc, self.wsum
 
-    def _update_gains(self, warped, ring, smooth):
+    def _update_gains(self, warped, ring, smooth, step=1):
         g = self.grid
-        r = np.linalg.norm(g.xy(), axis=-1)
+        r = np.linalg.norm(g.xy(), axis=-1)[::step, ::step]
         band = (r > ring[0]) & (r < ring[1])
         cams = list(warped)
         n = len(cams)
         A = np.zeros((n, n))
-        gray = {c: warped[c].mean(-1) for c in cams}
+        gray = {c: warped[c][::step, ::step].mean(-1) for c in cams}
+        wts = {c: self.maps[c][2][::step, ::step] for c in cams}
         for i in range(n):
             for j in range(i + 1, n):
-                ov = (
-                    (self.maps[cams[i]][2] > 0.01)
-                    & (self.maps[cams[j]][2] > 0.01)
-                    & band
-                )
-                k = int(ov.sum())
+                ov = (wts[cams[i]] > 0.01) & (wts[cams[j]] > 0.01) & band
+                k = int(ov.sum()) * step * step
                 if k < 500:
                     continue
                 mi, mj, w = (
@@ -182,7 +185,11 @@ def zone_edge(outline, zones, nominal=1.0, band=0.12):
     (K, 2), boundary radius (K,)) per sector. The edge is the outline grown by min(clearance, nominal); a
     3-sector circular minimum then mean pulls neighbours of a near obstacle in too and keeps edges smooth."""
     ang = zones.angles()
-    rb = boundary_radius(outline, zones.centre, ang)
+    if (
+        getattr(zones, "_rb", None) is None
+    ):  # the outline does not move: intersect it once
+        zones._rb = boundary_radius(outline, zones.centre, ang)
+    rb = zones._rb
     c = np.minimum(zones.clearance, nominal)
     cm = np.minimum(np.minimum(c, np.roll(c, 1)), np.roll(c, -1))
     c = (np.roll(cm, 1) + cm + np.roll(cm, -1)) / 3
@@ -257,28 +264,39 @@ def draw_zone(img, grid, outline, zones, nominal=1.0, band=0.12):
         )
 
 
+_ALPHA = {}
+
+
 def compose(floor, wsum, grid, boxes, outline, zones, pad=0.12, fade=0.6, nominal=1.0):
-    """The finished surround view (uint8 BGR)."""
+    """The finished surround view (uint8 BGR). The alpha (seen by a camera, faded with distance, clear of
+    the robot) depends only on the rig and the outline: computed once per grid."""
     import cv2
 
-    img = floor.copy()
-    seen = cv2.GaussianBlur((wsum > 1e-4).astype(np.float32), (7, 7), 0)
-    r = np.linalg.norm(grid.xy(), axis=-1)
-    radial = np.clip((grid.half - r) / (grid.half * (1 - fade)), 0, 1)
-    k = max(1, int(round(pad / grid.res)))
-    fp = cv2.dilate(
-        cv2.fillPoly(
-            np.zeros((grid.n, grid.n), np.uint8),
-            [grid.px(outline).astype(np.int32)],
-            255,
-        ),
-        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1)),
-    )
-    a = (
-        seen * radial * (1 - cv2.GaussianBlur(fp.astype(np.float32) / 255, (9, 9), 0))
-    )[..., None]
+    key = (id(grid), id(wsum), round(pad, 4), round(fade, 4), outline.tobytes())
+    a = _ALPHA.get(key)
+    if a is None:
+        seen = cv2.GaussianBlur((wsum > 1e-4).astype(np.float32), (7, 7), 0)
+        r = np.linalg.norm(grid.xy(), axis=-1)
+        radial = np.clip((grid.half - r) / (grid.half * (1 - fade)), 0, 1)
+        k = max(1, int(round(pad / grid.res)))
+        fp = cv2.dilate(
+            cv2.fillPoly(
+                np.zeros((grid.n, grid.n), np.uint8),
+                [grid.px(outline).astype(np.int32)],
+                255,
+            ),
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1)),
+        )
+        a = (
+            seen
+            * radial
+            * (1 - cv2.GaussianBlur(fp.astype(np.float32) / 255, (9, 9), 0))
+        )[..., None]
+        a = a.astype(np.float32)
+        _ALPHA.clear()
+        _ALPHA[key] = a
     img = np.clip(
-        img * a + np.array([38, 36, 34], np.float32) * (1 - a), 0, 255
+        floor * a + np.array([38, 36, 34], np.float32) * (1 - a), 0, 255
     ).astype(np.uint8)
     if zones is not None:
         draw_zone(img, grid, outline, zones, nominal)

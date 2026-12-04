@@ -6,7 +6,8 @@ Publishes, all in base_link:
   /fisheye_depth/surround/compressed      sensor_msgs/CompressedImage: the surround view with the zone
   /fisheye_depth/zone                     visualization_msgs/MarkerArray: the zone edge, coloured by distance
   /fisheye_depth/obstacles                sensor_msgs/PointCloud2: the obstacle points the zones come from
-  /fisheye_depth/<camera>/depth/compressed  the central view and its depth, side by side (debug)
+  /fisheye_depth/<camera>/depth/compressed  the central view's depth (turbo: red near, blue 6 m+, black unknown)
+  /fisheye_depth/<camera>/view/compressed   the upright pinhole view it came from
   /fisheye_depth/nearest                  std_msgs/Float32: the nearest clearance, m
   /fisheye_depth/clearance                std_msgs/Float32MultiArray: clearance per sector (sectors about the
                                           outline centre, from -pi, counter-clockwise)
@@ -47,7 +48,7 @@ def main():  # noqa: C901 - one node, laid out in order
     from .camera import load_calibration
     from .footprint import chair_boxes, outline, rectangle
     from .obstacles import SelfMap
-    from .offline import view_tile
+    from .offline import depth_colour
     from .pipeline import Pipeline
     from .zipdepth import ZipDepth
 
@@ -62,7 +63,7 @@ def main():  # noqa: C901 - one node, laid out in order
             "bev_masks": "",
             "robot": "",
             "self_map": "",
-            "rate": 2.0,
+            "rate": 5.0,
             "sweeps": 1,
             "reference_camera": "fisheye_front_left",
             "fp16": True,
@@ -138,6 +139,12 @@ def main():  # noqa: C901 - one node, laid out in order
     pub_cam = {
         c: node.create_publisher(
             CompressedImage, f"/fisheye_depth/{c}/depth/compressed", 2
+        )
+        for c in CAMERAS
+    }
+    pub_vw = {
+        c: node.create_publisher(
+            CompressedImage, f"/fisheye_depth/{c}/view/compressed", 2
         )
         for c in CAMERAS
     }
@@ -251,12 +258,17 @@ def main():  # noqa: C901 - one node, laid out in order
         )
         pub_near.publish(Float32(data=float(res["clearance"].min())))
         pub_clear.publish(Float32MultiArray(data=[float(x) for x in res["clearance"]]))
-        if p["publish_views"]:
+        if p[
+            "publish_views"
+        ]:  # each camera's central view: its depth, and the upright image it came from
             for v in pipe.views:
                 if v.index == 1 and v.camera in pub_cam:
-                    m = jpeg(header, view_tile(meas, v, (416, 256)), 80)
+                    m = jpeg(header, depth_colour(meas, v, (v.width, v.height)), 85)
                     if m:
                         pub_cam[v.camera].publish(m)
+                    m = jpeg(header, meas["views"][v.name], 80)
+                    if m:
+                        pub_vw[v.camera].publish(m)
         dt = time.monotonic() - t0
         state["t"].append(dt)
         state["n"] += 1
