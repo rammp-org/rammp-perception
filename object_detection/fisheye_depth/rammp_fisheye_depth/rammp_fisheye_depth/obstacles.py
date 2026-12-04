@@ -49,6 +49,34 @@ def distance_to(poly, xy):
     return best
 
 
+class OutlineDistance:
+    """distance_to(outline, xy) by table lookup: the distance outside the outline, rasterised once at `res`
+    out to `reach` (cv2.distanceTransform). Points past the reach get inf."""
+
+    def __init__(self, outline, reach, res=0.01):
+        import cv2
+
+        self.res = res
+        self.lo = np.asarray(outline, float).min(0) - reach
+        hi = np.asarray(outline, float).max(0) + reach
+        w, h = (np.ceil((hi - self.lo) / res).astype(int) + 1).tolist()
+        px = np.round((np.asarray(outline, float) - self.lo) / res).astype(np.int32)
+        free = cv2.fillPoly(
+            np.full((h, w), 255, np.uint8), [px], 0
+        )  # 0 inside the outline
+        self.table = (
+            cv2.distanceTransform(free, cv2.DIST_L2, cv2.DIST_MASK_PRECISE) * res
+        )
+
+    def __call__(self, xy):
+        ij = np.round((np.asarray(xy, float) - self.lo) / self.res).astype(np.int64)
+        h, w = self.table.shape
+        ok = (ij[:, 0] >= 0) & (ij[:, 0] < w) & (ij[:, 1] >= 0) & (ij[:, 1] < h)
+        d = np.full(len(ij), np.inf, np.float32)
+        d[ok] = self.table[ij[ok, 1], ij[ok, 0]]
+        return d
+
+
 class Zones:
     """Clearance per direction around the outline (sectors about its centre), smoothed over time.
 
@@ -84,6 +112,9 @@ class Zones:
             smooth,
         )
         self.clearance = np.full(sectors, max_range)
+        self.max_points = 20000
+        self.distance = OutlineDistance(self.outline, max_range + 0.1)
+        self.points = np.zeros((0, 3))
 
     def sector_of(self, xy):
         a = np.arctan2(xy[:, 1] - self.centre[1], xy[:, 0] - self.centre[0])
@@ -98,18 +129,29 @@ class Zones:
         """points (N, 3) in base_link -> clearance (sectors,), m; also kept as self.clearance. Points on
         self_map's robot cells are left out."""
         p = self.obstacle_points(points)
+        if (
+            len(p) > self.max_points
+        ):  # evenly thinned: the percentile per sector barely moves
+            p = p[:: int(np.ceil(len(p) / self.max_points))]
         if self_map is not None and len(p):
             p = p[~self_map.is_self(p)]
         xy = p[:, :2]
-        d = distance_to(self.outline, xy)
+        d = self.distance(xy)
         keep = (d > self.ignore) & (d < self.max_range)
+        self.points = p[
+            keep
+        ]  # the obstacle points this update used (thinned, robot removed)
         xy, d = xy[keep], d[keep]
         s = self.sector_of(xy)
+        # every sector's percentile at once: sort by (sector, distance), pick each sector's rank by index
+        cnt = np.bincount(s, minlength=self.n)
+        ds = d[np.lexsort((d, s))]
+        start = np.r_[0, np.cumsum(cnt)[:-1]]
+        ok = cnt >= self.min_points
         now = np.full(self.n, self.max_range)
-        for k in range(self.n):
-            dk = d[s == k]
-            if len(dk) >= self.min_points:
-                now[k] = np.percentile(dk, self.pct)
+        if ok.any():
+            rank = start + np.floor(self.pct / 100.0 * (cnt - 1)).astype(int)
+            now[ok] = ds[rank[ok]]
         # approach immediately, recede smoothly: a new obstacle must show at once
         self.clearance = np.where(
             now < self.clearance,
@@ -158,9 +200,12 @@ class SelfMap:
         hit[i, j] = True
         self.hits += hit
         self.frames += 1
+        self._mask = None
 
     def mask(self):
-        """(n, n) bool: robot cells."""
+        """(n, n) bool: robot cells (cached until the next update)."""
+        if getattr(self, "_mask", None) is not None:
+            return self._mask
         m = self.hits > self.rate * max(self.frames, 1)
         for _ in range(self.grow):
             m = (
@@ -176,6 +221,7 @@ class SelfMap:
                 [(i + 0.5) * self.res - self.half, (j + 0.5) * self.res - self.half], -1
             ).reshape(-1, 2)
             m &= (distance_to(self.outline, xy) < self.near).reshape(self.n, self.n)
+        self._mask = m
         return m
 
     def is_self(self, xy):

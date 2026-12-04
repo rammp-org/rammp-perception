@@ -58,8 +58,25 @@ A deployment publishes them from `transforms/cameras.yaml` instead.
 - `/fisheye_depth/<camera>/depth/compressed`: each central view beside its depth;
 - `/fisheye_depth/nearest` and `/fisheye_depth/clearance`.
 
-Without `self_map`, it learns one while `/base/odom` shows the robot moving, and saves it on exit. ZipDepth runs all
-18 views in one batch. On this workstation a frame takes ~255 ms with one refinement sweep (`sweeps:=1`).
+Without `self_map`, it learns one while `/base/odom` shows the robot moving, and saves it on exit.
+
+`-p engine:=<file.engine>` runs ZipDepth as a TensorRT engine (`TrtZipDepth`) instead of PyTorch; `zipdepth`
+is then only the fallback. Build it on the Jetson from the ONNX export (input `image`, RGB 0-1, output `depth`)
+with `trtexec --fp16`. The rfdetr image has no TensorRT, so mount JetPack's
+`/usr/lib/python3.10/dist-packages/tensorrt` and its `libnvinfer*.so.10` / `libnvonnxparser.so.10` into it.
+Its output matches PyTorch's up to an affine map (correlation 0.999), which the per-view alignment absorbs.
+
+On the AGX Orin, one view per camera with background alignment, a frame takes ~121 ms (8 Hz):
+
+| stage                                               | ms  |
+| --------------------------------------------------- | --- |
+| JPEG decode (half size)                             | 25  |
+| ZipDepth, 6 views, TensorRT FP16 (PyTorch FP16: 33) | 16  |
+| reference + alignment                               | 11  |
+| obstacle points                                     | 13  |
+| surround view (GPU)                                 | 13  |
+| zones + drawing                                     | 25  |
+| publishing                                          | 16  |
 
 ## Offline
 
