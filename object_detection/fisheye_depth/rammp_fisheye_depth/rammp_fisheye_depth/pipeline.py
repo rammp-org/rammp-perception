@@ -5,9 +5,43 @@ bag and on the robot (reference: the scene camera's stereo depth)."""
 import numpy as np
 
 from .align import Aligner, reference_from_floor
-from .bev import FloorProjector, Grid, compose
+from .bev import FloorProjector, Grid, compose, surround_alpha
 from .camera import make_views, sample
 from .obstacles import Zones, points_base
+
+
+class LazyViews(dict):
+    """The views' images, left on the GPU and downloaded only when one is read (publishing, debugging)."""
+
+    def __init__(self, tensor, names):
+        super().__init__()
+        self._t, self._names = tensor, list(names)
+
+    def __missing__(self, name):
+        k = self._names.index(name)
+        im = (
+            self._t[k]
+            .clamp(0, 255)
+            .to(dtype=__import__("torch").uint8)
+            .permute(1, 2, 0)
+            .contiguous()
+            .cpu()
+            .numpy()
+        )
+        self[name] = im
+        return im
+
+    def __contains__(self, name):
+        return name in self._names
+
+    def __iter__(self):
+        return iter(self._names)
+
+    def keys(self):
+        return list(self._names)
+
+    def __len__(self):
+        return len(self._names)
 
 
 class Pipeline:
@@ -48,6 +82,7 @@ class Pipeline:
         )
         self.grid = Grid(half, res)
         self._pool = None
+        self.device = device
         self.floor = FloorProjector(
             cams,
             self.grid,
@@ -71,7 +106,51 @@ class Pipeline:
             v for v in self.views if v.camera == self.ref_cam and v.index == mid
         )
 
-    def depth(self, images, reference=None):
+    def _gpu_views(self, x):
+        """The views cut from uploaded fisheyes (cameras, 3, H, W) on the GPU -> (views, 3, h, w) BGR."""
+        import torch
+        import torch.nn.functional as F
+
+        h, w = x.shape[-2:]
+        if getattr(self, "_vsize", None) != (h, w):
+            idx = {c: k for k, c in enumerate(self.floor.cams)}
+            g = [
+                np.stack([2 * v.map_x / (w - 1) - 1, 2 * v.map_y / (h - 1) - 1], -1)
+                for v in self.views
+            ]
+            self._vgrid = (
+                torch.from_numpy(np.stack(g).astype(np.float32)).to(self.device).half()
+            )
+            self._vcam = torch.tensor(
+                [idx[v.camera] for v in self.views], device=self.device
+            )
+            self._vsize = (h, w)
+        return F.grid_sample(
+            x[self._vcam],
+            self._vgrid,
+            mode="bilinear",
+            padding_mode="zeros",
+            align_corners=True,
+        )
+
+    def _keeps(self):
+        """Each view's keep mask (inside the lens, not robot): fixed, so sampled once."""
+        if getattr(self, "_keep_cache", None) is None:
+            import cv2
+
+            self._keep_cache = {}
+            for v in self.views:
+                keep = v.valid.copy()
+                m = self.masks.get(v.camera)
+                if m is not None:
+                    keep &= (
+                        cv2.remap(m, v.map_x, v.map_y, cv2.INTER_NEAREST, borderValue=0)
+                        > 127
+                    )
+                self._keep_cache[v.name] = keep
+        return self._keep_cache
+
+    def depth(self, images, reference=None, uploaded=None):
         """images {camera: BGR fisheye} -> ({view: metric depth}, {view: keep}, {view: BGR view}, info).
         reference {view name: metric depth map}; None = the reference camera's central view fitted to the
         floor (a stand-in until a metric sensor is wired in)."""
@@ -79,6 +158,18 @@ class Pipeline:
 
         t0 = time.perf_counter()
         vimg, keep, rel = {}, {}, {}
+        if uploaded is not None and hasattr(
+            self.net, "batch_tensor"
+        ):  # everything stays on the GPU
+            vt = self._gpu_views(uploaded)
+            names = [v.name for v in self.views]
+            keep = self._keeps()
+            vimg = LazyViews(vt, names)
+            t1 = time.perf_counter()
+            rel = dict(zip(names, self.net.batch_tensor(vt), strict=True))
+            return self._finish_depth(
+                rel, vimg, keep, reference, t0, t1, time.perf_counter()
+            )
         for v in self.views:
             if v.camera not in images:
                 continue
@@ -94,6 +185,11 @@ class Pipeline:
         else:
             rel = {n: self.net(vimg[n]) for n in names}
         t2 = time.perf_counter()
+        return self._finish_depth(rel, vimg, keep, reference, t0, t1, t2)
+
+    def _finish_depth(self, rel, vimg, keep, reference, t0, t1, t2):
+        import time
+
         info = {}
         if reference is None:
             rv = self.reference_view()
@@ -129,6 +225,33 @@ class Pipeline:
             self._pool = ThreadPoolExecutor(1)
         import time
 
+        if self.device and all(c in images for c in self.floor.cams):
+            t = time.perf_counter()
+            x = self.floor.upload(images)
+            t_up = time.perf_counter() - t
+            alpha = surround_alpha(self.grid, self.floor.wsum, self.outline)
+            depth, keep, vimg, info = self.depth(images, reference, uploaded=x)
+            t0 = time.perf_counter()
+            pts = [
+                points_base(v, depth[v.name], keep[v.name], floor_z=self.floor_z)
+                for v in self.views
+                if v.name in depth
+            ]
+            t1 = time.perf_counter()
+            floor, wsum = self.floor.render_tensor(x, alpha)
+            info.setdefault("timing", {}).update(
+                points=t1 - t0, surround=time.perf_counter() - t1
+            )
+            info["timing"]["upload"] = t_up
+            return {
+                "depth": depth,
+                "keep": keep,
+                "views": vimg,
+                "info": info,
+                "floor": floor,
+                "wsum": wsum,
+                "points": np.concatenate(pts) if pts else np.zeros((0, 3)),
+            }
         floor_job = self._pool.submit(self.floor.render, images)
         depth, keep, vimg, info = self.depth(images, reference)
         t0 = time.perf_counter()

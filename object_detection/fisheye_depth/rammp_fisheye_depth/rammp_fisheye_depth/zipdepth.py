@@ -51,3 +51,21 @@ class ZipDepth:
                 d[:, None], x.shape[-2:], mode="bilinear", align_corners=True
             )[:, 0]
         return d.float().cpu().numpy()
+
+    def batch_tensor(self, x_bgr):
+        """(N, 3, H, W) BGR 0-255 tensor already on the GPU -> (N, H, W) float32 numpy. No upload."""
+        import torch
+
+        m = self.net
+        x = (x_bgr[:, [2, 1, 0]].to(m.dtype) / 255.0).contiguous(
+            memory_format=torch.channels_last
+        )
+        with torch.no_grad():
+            d = m.model(x)
+        if d.dim() == 4:
+            d = d[:, 0]
+        if d.shape[-2:] != x.shape[-2:]:
+            d = torch.nn.functional.interpolate(
+                d[:, None], x.shape[-2:], mode="bilinear", align_corners=True
+            )[:, 0]
+        return d.float().cpu().numpy()
