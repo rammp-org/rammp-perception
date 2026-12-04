@@ -177,20 +177,28 @@ def draw_robot(img, grid, boxes):
         )
 
 
+def zone_edge(outline, zones, nominal=1.0, band=0.12):
+    """The zone's geometry in base_link: (edge (K, 2), inner edge (K, 2), drawn clearance (K,), direction
+    (K, 2), boundary radius (K,)) per sector. The edge is the outline grown by min(clearance, nominal); a
+    3-sector circular minimum then mean pulls neighbours of a near obstacle in too and keeps edges smooth."""
+    ang = zones.angles()
+    rb = boundary_radius(outline, zones.centre, ang)
+    c = np.minimum(zones.clearance, nominal)
+    cm = np.minimum(np.minimum(c, np.roll(c, 1)), np.roll(c, -1))
+    c = (np.roll(cm, 1) + cm + np.roll(cm, -1)) / 3
+    dirs = np.stack([np.cos(ang), np.sin(ang)], 1)
+    edge = zones.centre + dirs * (rb + c)[:, None]
+    inner = zones.centre + dirs * (rb + np.maximum(c - band, 0.0))[:, None]
+    return edge, inner, c, dirs, rb
+
+
 def draw_zone(img, grid, outline, zones, nominal=1.0, band=0.12):
     """The parking zone: the outline grown by min(clearance, nominal) per direction; a translucent fill,
     and its edge as a coloured band where something is within `nominal`."""
     import cv2
 
     ang = zones.angles()
-    rb = boundary_radius(outline, zones.centre, ang)
-    c = np.minimum(zones.clearance, nominal)
-    # a 3-sector circular minimum then mean: neighbours of a near obstacle pull in too, edges stay smooth
-    cm = np.minimum(np.minimum(c, np.roll(c, 1)), np.roll(c, -1))
-    c = (np.roll(cm, 1) + cm + np.roll(cm, -1)) / 3
-    dirs = np.stack([np.cos(ang), np.sin(ang)], 1)
-    edge = zones.centre + dirs * (rb + c)[:, None]
-    inner = zones.centre + dirs * (rb + np.maximum(c - band, 0.0))[:, None]
+    edge, inner, c, dirs, rb = zone_edge(outline, zones, nominal, band)
     overlay = img.copy()
     poly = grid.px(edge).astype(np.int32)
     cv2.fillPoly(overlay, [poly], (170, 150, 60))

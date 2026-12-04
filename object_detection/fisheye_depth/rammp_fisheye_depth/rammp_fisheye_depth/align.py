@@ -147,7 +147,7 @@ class Aligner:
             np.linspace(0, vs.width - 1, g), np.linspace(0, vs.height - 1, g)
         )
         uv_s = np.stack([uu.ravel(), vv.ravel()], 1)
-        zs = bilinear(np.nan_to_num(depth_src, nan=0.0, posinf=0.0), uv_s)
+        zs = bilinear(depth_src, uv_s)
         ok = (zs > 0.05) & (zs < self.max_range)
         p_base = (vs.rays(uv_s[ok]) * zs[ok, None]) @ vs.base_from_view[
             :3, :3
@@ -216,7 +216,9 @@ class Aligner:
                 )
             if not len(uv_s):
                 continue
-            zs = bilinear(np.nan_to_num(depth[src], nan=0.0, posinf=0.0), uv_s)
+            zs = bilinear(
+                depth[src], uv_s
+            )  # depth maps here are clean: 0 where unknown
             ok = (
                 (zs > 0.05)
                 & (zs < self.max_range)
@@ -253,13 +255,17 @@ class Aligner:
             return np.zeros((0, 2)), np.zeros(0)
         return got[0], got[1]
 
-    def _fit(self, n, rel, images, keeps, depth, feats, ab_prev=None):
+    def _fit(self, n, rel, images, keeps, depth, feats, floors):
         uv, z, srcs = self._constraints(n, rel, images, keeps, depth, feats)
         if len(z) < self.min_n:
             return None, len(z), srcs
         ab = fit_affine(bilinear(rel[n], uv), 1.0 / z)
         if ab is not None and self.floor_z is not None:
-            fu, fz = self._floor(n, rel[n], keeps[n])
+            if (
+                n not in floors
+            ):  # the floor pixels of a view do not change within a frame
+                floors[n] = self._floor(n, rel[n], keeps[n])
+            fu, fz = floors[n]
             if len(fz) >= self.min_n:
                 ab = (
                     fit_affine(
@@ -275,7 +281,16 @@ class Aligner:
         """rel {view: relative inverse depth}, images {view: BGR}, keeps {view: bool mask},
         reference {view: metric depth map (z, m; nan where unknown)} -> {view: metric depth map},
         {view: (a, b)}, {view: (constraints, source)}. Views that cannot be linked stay unaligned."""
+        clean = {
+            n: np.nan_to_num(np.asarray(z, float), nan=0.0, posinf=0.0)
+            for n, z in reference.items()
+        }
         depth = {n: np.asarray(z, float) for n, z in reference.items()}
+        floors = {}
+        neighbours = {}
+        for a, b, _ in self.pairs:
+            neighbours.setdefault(a, set()).add(b)
+            neighbours.setdefault(b, set()).add(a)
         params, info = (
             {},
             {n: (int(np.isfinite(z).sum()), "reference") for n, z in reference.items()},
@@ -287,21 +302,32 @@ class Aligner:
             z = depth_of(ab, rel[n])
             z[~keeps[n]] = np.nan
             depth[n] = z
+            clean[n] = np.nan_to_num(z, nan=0.0, posinf=0.0)
 
         todo = [n for n in rel if n not in depth]
-        while todo:  # breadth first: the best-linked unaligned view next
-            scored = [
-                (len(self._constraints(n, rel, images, keeps, depth, feats)[1]), n)
+        tried = set()
+        while todo:
+            # breadth first: the unaligned view with the most aligned neighbours next (cheap to count; the
+            # constraints are computed for that one only)
+            cand = [
+                (len(neighbours.get(n, set()) & clean.keys()), n)
                 for n in todo
+                if n not in tried
             ]
-            k, n = max(scored)
-            if k < self.min_n:
+            cand = [c for c in cand if c[0] > 0]
+            if not cand:
                 break
-            ab, k, srcs = self._fit(n, rel, images, keeps, depth, feats)
-            todo.remove(n)
+            _, n = max(cand)
+            ab, k, srcs = self._fit(n, rel, images, keeps, clean, feats, floors)
             if ab is None:
-                info[n] = (k, "fit failed")
+                tried.add(n)  # may link later, once more neighbours are aligned
+                info[n] = (
+                    k,
+                    "fit failed" if k >= self.min_n else "too few constraints",
+                )
                 continue
+            todo.remove(n)
+            tried.clear()
             set_view(n, ab)
             info[n] = (k, "+".join(sorted(set(srcs))))
         for _ in range(self.sweeps):  # refit each view against all aligned neighbours
@@ -311,8 +337,9 @@ class Aligner:
                     rel,
                     images,
                     keeps,
-                    {m: z for m, z in depth.items() if m != n},
+                    {m: z for m, z in clean.items() if m != n},
                     feats,
+                    floors,
                 )
                 if ab is not None:
                     set_view(n, ab)

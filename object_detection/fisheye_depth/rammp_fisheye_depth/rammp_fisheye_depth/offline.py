@@ -94,48 +94,47 @@ def odometry(bag, topic="/base/odom"):
     return np.array(out).reshape(-1, 3)
 
 
-def depth_strip(result, views, size=(208, 128)):
-    """The central views and their aligned depth, side by side, one row per camera pair."""
+def view_tile(result, v, size=(208, 128)):
+    """One view and its aligned depth (turbo, 0-6 m), side by side."""
     import cv2
 
-    tiles = []
-    for v in views:
-        if v.index != 1:
-            continue
-        im = cv2.resize(result["views"][v.name], size)
-        z = result["depth"].get(v.name)
-        if z is None:
-            d = np.zeros_like(im)
-            cv2.putText(
-                d,
-                "not aligned",
-                (10, size[1] // 2),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.45,
-                (200, 200, 200),
-                1,
-            )
-        else:
-            zz = cv2.resize(
-                np.nan_to_num(z, nan=0.0, posinf=0.0),
-                size,
-                interpolation=cv2.INTER_NEAREST,
-            )
-            d = cv2.applyColorMap(
-                np.clip(255 * (1 - np.clip(zz, 0, 6) / 6), 0, 255).astype(np.uint8),
-                cv2.COLORMAP_TURBO,
-            )
-            d[zz <= 0] = 0
+    im = cv2.resize(result["views"][v.name], size)
+    z = result["depth"].get(v.name)
+    if z is None:
+        d = np.zeros_like(im)
         cv2.putText(
-            im,
-            v.camera.removeprefix("fisheye_"),
-            (4, 14),
+            d,
+            "not aligned",
+            (10, size[1] // 2),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.42,
-            (255, 255, 0),
+            0.45,
+            (200, 200, 200),
             1,
         )
-        tiles.append(np.hstack([im, d]))
+    else:
+        zz = cv2.resize(
+            np.nan_to_num(z, nan=0.0, posinf=0.0), size, interpolation=cv2.INTER_NEAREST
+        )
+        d = cv2.applyColorMap(
+            np.clip(255 * (1 - np.clip(zz, 0, 6) / 6), 0, 255).astype(np.uint8),
+            cv2.COLORMAP_TURBO,
+        )
+        d[zz <= 0] = 0
+    cv2.putText(
+        im,
+        v.camera.removeprefix("fisheye_"),
+        (4, 14),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.42,
+        (255, 255, 0),
+        1,
+    )
+    return np.hstack([im, d])
+
+
+def depth_strip(result, views, size=(208, 128)):
+    """The central views and their aligned depth, side by side, one row per camera pair."""
+    tiles = [view_tile(result, v, size) for v in views if v.index == 1]
     rows = [
         np.hstack(tiles[i : i + 2])
         if i + 1 < len(tiles)

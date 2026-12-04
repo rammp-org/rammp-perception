@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""The fisheye depth pipeline live: the six fisheyes' compressed images in; metric depth, obstacle clearance
+and the surround view out, at `rate` Hz (frames are dropped when processing is slower).
+
+Publishes, all in base_link:
+  /fisheye_depth/surround/compressed      sensor_msgs/CompressedImage: the surround view with the zone
+  /fisheye_depth/zone                     visualization_msgs/MarkerArray: the zone edge, coloured by distance
+  /fisheye_depth/obstacles                sensor_msgs/PointCloud2: the obstacle points the zones come from
+  /fisheye_depth/<camera>/depth/compressed  the central view and its depth, side by side (debug)
+  /fisheye_depth/nearest                  std_msgs/Float32: the nearest clearance, m
+  /fisheye_depth/clearance                std_msgs/Float32MultiArray: clearance per sector (sectors about the
+                                          outline centre, from -pi, counter-clockwise)
+
+Parameters: calibration (calibration.json), zipdepth (checkpoint), masks / bev_masks (folders of <camera>.png),
+robot (rammp-deployments robot config: the outline), self_map (.npz; empty = learn it while /base/odom shows
+the robot moving), rate, sweeps, reference_camera, image_topic (with {name}), publish_views.
+The reference is the floor fit of reference_camera's central view until the scene camera's depth is wired in.
+"""
+
+import os
+import threading
+import time
+
+import numpy as np
+
+CAMERAS = [
+    "fisheye_front_left",
+    "fisheye_front_right",
+    "fisheye_side_left",
+    "fisheye_side_right",
+    "fisheye_rear_left",
+    "fisheye_rear_right",
+]
+
+
+def main():  # noqa: C901 - one node, laid out in order
+    import cv2
+    import rclpy
+    from nav_msgs.msg import Odometry
+    from rclpy.qos import qos_profile_sensor_data
+    from sensor_msgs.msg import CompressedImage, PointCloud2
+    from sensor_msgs_py import point_cloud2
+    from std_msgs.msg import Float32, Float32MultiArray, Header
+    from visualization_msgs.msg import Marker, MarkerArray
+
+    from .bev import zone_colour, zone_edge
+    from .camera import load_calibration
+    from .footprint import chair_boxes, outline, rectangle
+    from .obstacles import SelfMap
+    from .offline import view_tile
+    from .pipeline import Pipeline
+    from .zipdepth import ZipDepth
+
+    rclpy.init()
+    node = rclpy.create_node("fisheye_depth")
+    p = {
+        k: node.declare_parameter(k, v).value
+        for k, v in {
+            "calibration": "",
+            "zipdepth": "",
+            "masks": "",
+            "bev_masks": "",
+            "robot": "",
+            "self_map": "",
+            "rate": 2.0,
+            "sweeps": 1,
+            "reference_camera": "fisheye_front_left",
+            "fp16": True,
+            "image_topic": "/{name}/image_raw/compressed",
+            "odom_topic": "/base/odom",
+            "publish_views": True,
+            "nominal": 1.0,
+            "half": 3.0,
+            "res": 0.01,
+            "max_skew": 0.1,
+            "base_frame": "base_link",
+        }.items()
+    }
+    log = node.get_logger()
+    for k in ("calibration", "zipdepth"):
+        if not p[k]:
+            raise SystemExit(f"set the {k} parameter")
+
+    def read_masks(d):
+        return {
+            c: cv2.imread(os.path.join(d, f"{c}.png"), cv2.IMREAD_GRAYSCALE)
+            for c in CAMERAS
+            if d and os.path.exists(os.path.join(d, f"{c}.png"))
+        }
+
+    boxes = chair_boxes(p["robot"]) if p["robot"] else []
+    poly = outline(boxes) if boxes else rectangle(-0.4, -0.35, 0.8, 0.35)
+    masks_raw, bev_masks_raw = (
+        read_masks(p["masks"]),
+        read_masks(p["bev_masks"]) if p["bev_masks"] else None,
+    )
+    net = ZipDepth(p["zipdepth"], fp16=p["fp16"])
+    self_map = SelfMap.load(p["self_map"]) if p["self_map"] else SelfMap(outline=poly)
+    learn_self = not p["self_map"]
+    log.info(
+        f"ZipDepth ready; outline {len(poly)} corners; self-map {'from ' + p['self_map'] if p['self_map'] else 'learned while moving'}"
+    )
+
+    latest, lock = {}, threading.Lock()
+    moving = {"until": 0.0}
+
+    def on_image(cam):
+        def f(msg):
+            with lock:
+                latest[cam] = (
+                    msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9,
+                    msg,
+                )
+
+        return f
+
+    for c in CAMERAS:
+        node.create_subscription(
+            CompressedImage,
+            p["image_topic"].format(name=c),
+            on_image(c),
+            qos_profile_sensor_data,
+        )
+
+    def on_odom(msg):
+        tw = msg.twist.twist
+        if abs(tw.linear.x) > 0.05 or abs(tw.angular.z) > 0.1:
+            moving["until"] = time.monotonic() + 0.5
+
+    node.create_subscription(Odometry, p["odom_topic"], on_odom, 20)
+    pub_view = node.create_publisher(
+        CompressedImage, "/fisheye_depth/surround/compressed", 2
+    )
+    pub_zone = node.create_publisher(MarkerArray, "/fisheye_depth/zone", 2)
+    pub_pts = node.create_publisher(PointCloud2, "/fisheye_depth/obstacles", 2)
+    pub_near = node.create_publisher(Float32, "/fisheye_depth/nearest", 2)
+    pub_clear = node.create_publisher(Float32MultiArray, "/fisheye_depth/clearance", 2)
+    pub_cam = {
+        c: node.create_publisher(
+            CompressedImage, f"/fisheye_depth/{c}/depth/compressed", 2
+        )
+        for c in CAMERAS
+    }
+
+    state = {"pipe": None, "n": 0, "t": [], "last_warn": 0.0}
+
+    def zone_markers(header, pipe):
+        edge, _, c, _, _ = zone_edge(pipe.outline, pipe.zones, p["nominal"])
+        m = Marker(
+            header=header, ns="zone", id=0, type=Marker.LINE_STRIP, action=Marker.ADD
+        )
+        m.scale.x = 0.04
+        m.pose.orientation.w = 1.0
+        z = pipe.floor_z + 0.02
+        from geometry_msgs.msg import Point
+        from std_msgs.msg import ColorRGBA
+
+        for k in list(range(len(edge))) + [0]:
+            m.points.append(Point(x=float(edge[k, 0]), y=float(edge[k, 1]), z=z))
+            b, g, r = (
+                zone_colour(pipe.zones.clearance[k])
+                if pipe.zones.clearance[k] < p["nominal"]
+                else (200, 200, 200)
+            )
+            m.colors.append(ColorRGBA(r=r / 255, g=g / 255, b=b / 255, a=1.0))
+        o = Marker(
+            header=header, ns="outline", id=1, type=Marker.LINE_STRIP, action=Marker.ADD
+        )
+        o.scale.x = 0.02
+        o.pose.orientation.w = 1.0
+        o.color.r, o.color.g, o.color.b, o.color.a = 0.6, 0.6, 0.65, 1.0
+        for x, y in list(pipe.outline) + [pipe.outline[0]]:
+            o.points.append(Point(x=float(x), y=float(y), z=z))
+        return MarkerArray(markers=[m, o])
+
+    def jpeg(header, img, q=85):
+        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, q])
+        return (
+            CompressedImage(header=header, format="jpeg", data=buf.tobytes())
+            if ok
+            else None
+        )
+
+    def step():
+        with lock:
+            got = dict(latest)
+        if len(got) < len(CAMERAS):
+            if time.monotonic() - state["last_warn"] > 5:
+                log.warn(f"waiting for {', '.join(c for c in CAMERAS if c not in got)}")
+                state["last_warn"] = time.monotonic()
+            return
+        stamps = [v[0] for v in got.values()]
+        if max(stamps) - min(stamps) > p["max_skew"]:
+            return  # a camera is behind; the next tick has a matching set
+        t0 = time.monotonic()
+        images = {
+            c: cv2.imdecode(np.frombuffer(bytes(m.data), np.uint8), cv2.IMREAD_COLOR)
+            for c, (_, m) in got.items()
+        }
+        if state["pipe"] is None:
+            h, w = images[CAMERAS[0]].shape[:2]
+            cams = load_calibration(p["calibration"], size=(w, h))
+            masks = {
+                c: cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST)
+                for c, m in masks_raw.items()
+            }
+            bevm = (
+                None
+                if bev_masks_raw is None
+                else {
+                    c: cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST)
+                    for c, m in bev_masks_raw.items()
+                }
+            )
+            state["pipe"] = Pipeline(
+                cams,
+                net,
+                poly,
+                boxes,
+                masks,
+                p["reference_camera"],
+                nominal=p["nominal"],
+                half=p["half"],
+                res=p["res"],
+                bev_masks=bevm,
+                sweeps=p["sweeps"],
+            )
+            log.info(f"pipeline for {w}x{h} images, {len(state['pipe'].views)} views")
+        pipe = state["pipe"]
+        meas = pipe.measure(images)
+        if learn_self and time.monotonic() < moving["until"]:
+            self_map.update(pipe.zones.obstacle_points(meas["points"]))
+        use = self_map if (not learn_self or self_map.frames >= 30) else None
+        res = pipe.finish(meas, use)
+        stamp = max(got.values(), key=lambda v: v[0])[1].header.stamp
+        header = Header(stamp=stamp, frame_id=p["base_frame"])
+        msg = jpeg(header, res["bev"])
+        if msg:
+            pub_view.publish(msg)
+        pub_zone.publish(zone_markers(header, pipe))
+        obs = pipe.zones.obstacle_points(meas["points"])
+        if use is not None and len(obs):
+            obs = obs[~use.is_self(obs)]
+        pub_pts.publish(
+            point_cloud2.create_cloud_xyz32(
+                header,
+                obs.astype(np.float32).tolist()
+                if len(obs) < 200000
+                else obs[::4].tolist(),
+            )
+        )
+        pub_near.publish(Float32(data=float(res["clearance"].min())))
+        pub_clear.publish(Float32MultiArray(data=[float(x) for x in res["clearance"]]))
+        if p["publish_views"]:
+            for v in pipe.views:
+                if v.index == 1 and v.camera in pub_cam:
+                    m = jpeg(header, view_tile(meas, v, (416, 256)), 80)
+                    if m:
+                        pub_cam[v.camera].publish(m)
+        dt = time.monotonic() - t0
+        state["t"].append(dt)
+        state["n"] += 1
+        if state["n"] % 20 == 0:
+            t = np.array(state["t"][-20:])
+            log.info(
+                f"{state['n']} frames: {1000 * t.mean():.0f} ms/frame ({1 / t.mean():.1f} Hz max), aligned "
+                f"{len(meas['depth'])}/{len(pipe.views)}, nearest {res['clearance'].min():.2f} m"
+                + (f", self-map {self_map.frames} moving frames" if learn_self else "")
+            )
+
+    stop = threading.Event()
+
+    def worker():
+        period = 1.0 / max(p["rate"], 0.1)
+        while not stop.is_set() and rclpy.ok():
+            t = time.monotonic()
+            try:
+                step()
+            except Exception as e:  # keep the node up; the next frame may work
+                log.error(f"frame failed: {type(e).__name__}: {e}")
+            stop.wait(max(0.0, period - (time.monotonic() - t)))
+
+    th = threading.Thread(target=worker, daemon=True)
+    th.start()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+        th.join(timeout=5)
+        if learn_self and self_map.frames:
+            path = os.path.join(os.environ.get("HOME", "/tmp"), "fisheye_self_map.npz")
+            self_map.save(path)
+            log.info(f"self-map from {self_map.frames} moving frames saved to {path}")
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

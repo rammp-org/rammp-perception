@@ -28,6 +28,7 @@ class Pipeline:
         nominal=1.0,
         bev_masks=None,
         ignore=0.15,
+        sweeps=3,
     ):
         """masks: robot masks for depth (white = keep); bev_masks: for the surround view (default: masks).
         ignore: m around the outline where nothing counts as an obstacle (the robot's own frame, feet)."""
@@ -35,7 +36,7 @@ class Pipeline:
         self.views = [
             v for c in cams.values() for v in make_views(c, yaws, hfov, view_size)
         ]
-        self.aligner = Aligner(self.views, floor_z=floor_z)
+        self.aligner = Aligner(self.views, floor_z=floor_z, sweeps=sweeps)
         self.ref_cam, self.floor_z, self.nominal = reference_camera, floor_z, nominal
         self.outline, self.boxes = np.asarray(outline, float), list(boxes)
         self.zones = Zones(
@@ -70,7 +71,13 @@ class Pipeline:
             vimg[v.name], keep[v.name] = sample(
                 images[v.camera], v, self.masks.get(v.camera)
             )
-            rel[v.name] = self.net(vimg[v.name])
+        names = list(vimg)
+        if hasattr(self.net, "batch"):  # one forward pass for every view
+            rel = dict(
+                zip(names, self.net.batch([vimg[n] for n in names]), strict=True)
+            )
+        else:
+            rel = {n: self.net(vimg[n]) for n in names}
         info = {}
         if reference is None:
             rv = self.reference_view()
