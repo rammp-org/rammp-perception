@@ -46,6 +46,7 @@ class Pipeline:
             ignore=ignore,
         )
         self.grid = Grid(half, res)
+        self._pool = None
         self.floor = FloorProjector(
             cams,
             self.grid,
@@ -97,14 +98,20 @@ class Pipeline:
         return depth, keep, vimg, info
 
     def measure(self, images, reference=None):
-        """Everything a frame needs from the cameras: depth, points in base_link, the floor image."""
+        """Everything a frame needs from the cameras: depth, points in base_link, the floor image. The floor
+        image is blended in a second thread while depth runs (its OpenCV work releases the GIL)."""
+        if self._pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            self._pool = ThreadPoolExecutor(1)
+        floor_job = self._pool.submit(self.floor.render, images)
         depth, keep, vimg, info = self.depth(images, reference)
         pts = [
             points_base(v, depth[v.name], keep[v.name], floor_z=self.floor_z)
             for v in self.views
             if v.name in depth
         ]
-        floor, wsum = self.floor.render(images)
+        floor, wsum = floor_job.result()
         return {
             "depth": depth,
             "keep": keep,

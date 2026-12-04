@@ -36,7 +36,19 @@ def bilinear(img, uv):
     )
 
 
-def fit_affine(p, inv_z, w=None, iters=8, huber=0.15):
+def _wls(p, y, w):
+    """Weighted least squares for y ~ a p + b by the 2 x 2 normal equations (much cheaper than lstsq for
+    the many small fits per frame, which on the Jetson's cores are mostly call overhead)."""
+    sw, swp, swy = w.sum(), (w * p).sum(), (w * y).sum()
+    swpp, swpy = (w * p * p).sum(), (w * p * y).sum()
+    det = sw * swpp - swp * swp
+    if abs(det) < 1e-12:
+        return None
+    a = (sw * swpy - swp * swy) / det
+    return a, (swy - a * swp) / sw
+
+
+def fit_affine(p, inv_z, w=None, iters=5, huber=0.15):
     """(a, b) with inv_z ~ a p + b; Huber on the relative inverse-depth residual. None if degenerate."""
     p, inv_z = np.asarray(p, float), np.asarray(inv_z, float)
     ok = np.isfinite(p) & np.isfinite(inv_z) & (inv_z > 0)
@@ -44,20 +56,20 @@ def fit_affine(p, inv_z, w=None, iters=8, huber=0.15):
     w = np.ones_like(p) if w is None else np.asarray(w, float)[ok]
     if len(p) < 8 or np.ptp(p) < 1e-6:
         return None
-    A = np.stack([p, np.ones_like(p)], 1)
-    ab = None
+    ab, r = None, None
     for _ in range(iters):
-        sw = np.sqrt(w)
-        ab = np.linalg.lstsq(A * sw[:, None], inv_z * sw, rcond=None)[0]
+        ab = _wls(p, inv_z, w)
+        if ab is None:
+            return None
         r = (
-            np.abs(A @ ab - inv_z) / inv_z
-        )  # relative error in inverse depth = relative error in depth (small)
+            np.abs(ab[0] * p + ab[1] - inv_z) / inv_z
+        )  # relative error in inverse depth = relative depth error
         w = np.where(r < huber, 1.0, huber / np.maximum(r, 1e-12))
     inl = (
         r < 2 * huber
     )  # Huber only down-weights: refit on the inliers so outliers no longer pull
     if inl.sum() >= 8:
-        ab = np.linalg.lstsq(A[inl], inv_z[inl], rcond=None)[0]
+        ab = _wls(p[inl], inv_z[inl], np.ones(int(inl.sum()))) or ab
     if ab[0] <= 0:
         return None
     return float(ab[0]), float(ab[1])
@@ -79,7 +91,7 @@ class Aligner:
         max_epipolar_px=10.0,
         min_constraints=30,
         ratio=0.75,
-        grid=24,
+        grid=16,
         max_range=8.0,
         floor_z=None,
         floor_tol=0.15,
@@ -142,7 +154,7 @@ class Aligner:
     def _projected(self, src, dst, depth_src):
         """Different-centre views: a pixel grid of src with metric depth, projected into dst -> (uv_src, uv_dst)."""
         vs, vd = self.views[src], self.views[dst]
-        g = self.grid * 2
+        g = int(self.grid * 1.5)
         uu, vv = np.meshgrid(
             np.linspace(0, vs.width - 1, g), np.linspace(0, vs.height - 1, g)
         )
@@ -356,7 +368,7 @@ def floor_inliers(
     range) agree with the floor -> (uv of the inliers, their floor depth, inlier fraction, (a, b)); None
     when there is too little floor."""
     h, w = rel.shape
-    uu, vv = np.meshgrid(np.arange(0, w, 4), np.arange(0, h, 4))
+    uu, vv = np.meshgrid(np.arange(0, w, 6), np.arange(0, h, 6))
     uv = np.stack([uu.ravel(), vv.ravel()], 1).astype(float)
     rays_base = view.rays(uv) @ view.base_from_view[:3, :3].T
     c = view.base_from_view[:3, 3]
@@ -376,20 +388,21 @@ def floor_inliers(
     p = rel[uv[cand, 1].astype(int), uv[cand, 0].astype(int)].astype(float)
     inv_floor = 1.0 / s[cand]
     rng = np.random.default_rng(seed)
-    best, best_in = None, 0
-    for _ in range(iters):
-        i, j = rng.choice(len(p), 2, replace=False)
-        if abs(p[i] - p[j]) < 1e-6:
-            continue
-        a = (inv_floor[i] - inv_floor[j]) / (p[i] - p[j])
-        b = inv_floor[i] - a * p[i]
-        if a <= 0:
-            continue
-        n_in = int((np.abs(a * p + b - inv_floor) / inv_floor < tol).sum())
-        if n_in > best_in:
-            best, best_in = (a, b), n_in
-    if best is None:
+    i, j = rng.integers(0, len(p), iters), rng.integers(0, len(p), iters)
+    dp = p[i] - p[j]
+    good = np.abs(dp) > 1e-6
+    a = np.where(good, (inv_floor[i] - inv_floor[j]) / np.where(good, dp, 1.0), -1.0)
+    b = inv_floor[i] - a * p[i]
+    good &= a > 0
+    if not good.any():
         return None
+    a, b = a[good], b[good]  # every hypothesis scored at once: (hypotheses, pixels)
+    n_in = (
+        np.abs(a[:, None] * p[None] + b[:, None] - inv_floor[None])
+        < tol * inv_floor[None]
+    ).sum(1)
+    k = int(np.argmax(n_in))
+    best = (float(a[k]), float(b[k]))
     inl = np.abs(best[0] * p + best[1] - inv_floor) / inv_floor < tol
     return uv[cand][inl], s[cand][inl], float(inl.mean()), best
 
