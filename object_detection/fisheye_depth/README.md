@@ -66,7 +66,7 @@ with `trtexec --fp16`. The rfdetr image has no TensorRT, so mount JetPack's
 `/usr/lib/python3.10/dist-packages/tensorrt` and its `libnvinfer*.so.10` / `libnvonnxparser.so.10` into it.
 Its output matches PyTorch's up to an affine map (correlation 0.999), which the per-view alignment absorbs.
 
-On the AGX Orin, one view per camera with background alignment, a frame takes ~121 ms (8 Hz):
+On the AGX Orin, one view per camera with background alignment, a frame takes ~103 ms (~10 Hz):
 
 | stage                                               | ms  |
 | --------------------------------------------------- | --- |

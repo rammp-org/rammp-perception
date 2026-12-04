@@ -246,6 +246,10 @@ def main():  # noqa: C901 - one node, laid out in order
             else None
         )
 
+    from concurrent.futures import ThreadPoolExecutor
+
+    decoder = ThreadPoolExecutor(len(CAMERAS), thread_name_prefix="decode")
+
     def step():
         with lock:
             got = dict(latest)
@@ -259,12 +263,21 @@ def main():  # noqa: C901 - one node, laid out in order
             return  # a camera is behind; the next tick has a matching set
         t0 = time.monotonic()
         t_dec0 = time.monotonic()
-        images = {
-            c: cv2.imdecode(
-                np.frombuffer(bytes(m.data), np.uint8), DECODE[p["decode_scale"]]
+        # one thread per camera: cv2.imdecode releases the GIL, so six decodes take about one's time
+        names = list(got)
+        images = dict(
+            zip(
+                names,
+                decoder.map(
+                    lambda m: cv2.imdecode(
+                        np.frombuffer(bytes(m.data), np.uint8),
+                        DECODE[p["decode_scale"]],
+                    ),
+                    [got[c][1] for c in names],
+                ),
+                strict=True,
             )
-            for c, (_, m) in got.items()
-        }
+        )
         t_dec = time.monotonic() - t_dec0
         if state["pipe"] is None:
             h, w = images[CAMERAS[0]].shape[:2]
