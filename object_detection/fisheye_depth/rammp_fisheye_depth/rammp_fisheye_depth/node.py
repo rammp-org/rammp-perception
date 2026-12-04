@@ -16,8 +16,11 @@ Parameters: calibration (calibration.json), zipdepth (checkpoint), masks / bev_m
 robot (rammp-deployments robot config: the outline), self_map (.npz; empty = learn it while /base/odom shows
 the robot moving), rate, views (per camera: 1, 2 or 3; fewer is faster), sweeps, reference_camera,
 image_topic (with {name}), publish_views (every views_every-th frame), decode_scale (1, 2, 4), gpu_surround,
-align ("background": the full alignment in a worker thread, frames use its latest result; or "every_frame").
-Every 20 frames it logs ms per frame and per stage.
+align ("background": the full alignment in a worker thread every align_period s, frames use its latest
+result; or "every_frame").
+pipelined (zones, drawing and publishing of one frame run in a second thread while the next frame's depth
+runs: a higher rate for the same delay). Every 20 frames it logs the rate, ms per stage, and the delay from
+capture to published (since_capture).
 The reference is the floor fit of reference_camera's central view until the scene camera's depth is wired in.
 """
 
@@ -59,6 +62,9 @@ def main():  # noqa: C901 - one node, laid out in order
     from std_msgs.msg import Float32, Float32MultiArray, Header
     from visualization_msgs.msg import Marker, MarkerArray
 
+    from builtin_interfaces.msg import Time
+
+    from . import cdr
     from .bev import zone_colour, zone_edge
     from .camera import load_calibration
     from .footprint import chair_boxes, outline, rectangle
@@ -86,6 +92,8 @@ def main():  # noqa: C901 - one node, laid out in order
             "gpu_surround": True,
             "views_every": 5,
             "align": "background",
+            "align_period": 1.0,
+            "pipelined": False,
             "reference_camera": "fisheye_front_left",
             "fp16": True,
             "image_topic": "/{name}/image_raw/compressed",
@@ -142,12 +150,11 @@ def main():  # noqa: C901 - one node, laid out in order
     moving = {"until": 0.0}
 
     def on_image(cam):
-        def f(msg):
+        # raw: the serialized message; only its stamp is read here (see cdr.py), the JPEG when it is used
+        def f(buf):
+            sec, nsec = cdr.stamp(buf)
             with lock:
-                latest[cam] = (
-                    msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9,
-                    msg,
-                )
+                latest[cam] = (sec + nsec * 1e-9, buf)
 
         return f
 
@@ -157,6 +164,7 @@ def main():  # noqa: C901 - one node, laid out in order
             p["image_topic"].format(name=c),
             on_image(c),
             qos_profile_sensor_data,
+            raw=True,
         )
 
     def on_odom(msg):
@@ -269,8 +277,8 @@ def main():  # noqa: C901 - one node, laid out in order
             zip(
                 names,
                 decoder.map(
-                    lambda m: cv2.imdecode(
-                        np.frombuffer(bytes(m.data), np.uint8),
+                    lambda buf: cv2.imdecode(
+                        np.frombuffer(cdr.compressed_image(buf)[4], np.uint8),
                         DECODE[p["decode_scale"]],
                     ),
                     [got[c][1] for c in names],
@@ -308,26 +316,42 @@ def main():  # noqa: C901 - one node, laid out in order
                 sweeps=p["sweeps"],
                 device="cuda" if p["gpu_surround"] else None,
                 align=p["align"],
+                align_period=p["align_period"],
                 yaws=VIEWS[p["views"]][0],
                 hfov=VIEWS[p["views"]][1],
             )
             log.info(f"pipeline for {w}x{h} images, {len(state['pipe'].views)} views")
         pipe = state["pipe"]
         meas = pipe.measure(images)
-        if learn_self and time.monotonic() < moving["until"]:
+        meas["info"].setdefault("timing", {})["decode"] = t_dec
+        job = (pipe, meas, got, t0, time.monotonic() < moving["until"])
+        if p["pipelined"]:
+            handoff.put(job)  # waits while the previous frame is still being finished
+        else:
+            finish(*job)
+
+    def finish(pipe, meas, got, t0, moving_now):
+        """The second half of a frame: zones, the surround view, publishing. With pipelined, it runs in its
+        own thread while the next frame's decode and depth run."""
+        if learn_self and moving_now:
             self_map.update(pipe.zones.obstacle_points(meas["points"]))
         use = self_map if (not learn_self or self_map.frames >= 30) else None
-        t_fin = time.monotonic()
         res = pipe.finish(meas, use)
         t_pub = time.monotonic()
-        meas["info"].setdefault("timing", {})["zones+compose"] = t_pub - t_fin
-        stamp = max(got.values(), key=lambda v: v[0])[1].header.stamp
-        header = Header(stamp=stamp, frame_id=p["base_frame"])
+        sec, nsec = cdr.stamp(
+            max(got.values(), key=lambda v: v[0])[1]
+        )  # the newest image's
+        header = Header(stamp=Time(sec=sec, nanosec=nsec), frame_id=p["base_frame"])
+        tm = meas["info"].setdefault("timing", {})
         msg = jpeg(header, res["bev"])
         if msg:
             pub_view.publish(msg)
+        t_a = time.monotonic()
+        tm["pub_surround"] = t_a - t_pub
         pub_zone.publish(zone_markers(header, pipe))
         pub_pts.publish(cloud_xyz(header, pipe.zones.points))
+        t_b = time.monotonic()
+        tm["pub_zone+cloud"] = t_b - t_a
         pub_near.publish(Float32(data=float(res["clearance"].min())))
         pub_clear.publish(Float32MultiArray(data=[float(x) for x in res["clearance"]]))
         if p["publish_views"]:
@@ -342,19 +366,19 @@ def main():  # noqa: C901 - one node, laid out in order
                     m = jpeg(header, meas["views"][v.name], 80)
                     if m:
                         pub_vw[v.camera].publish(m)
-        dt = time.monotonic() - t0
-        meas["info"]["timing"]["publish"] = time.monotonic() - t_pub
-        state["t"].append(dt)
+        now = time.monotonic()
+        tm["pub_views"] = now - t_b
+        state["t"].append(now)  # finish times: the frame rate
         stages = state.setdefault("stages", {})
-        stages.setdefault("decode", []).append(t_dec)
         for k, v in meas["info"].get("timing", {}).items():
             stages.setdefault(k, []).append(v)
-        stages.setdefault("total", []).append(dt)
+        stages.setdefault("frame", []).append(now - t0)  # decode to published
+        stages.setdefault("since_capture", []).append(time.time() - (sec + nsec * 1e-9))
         state["n"] += 1
         if state["n"] % 20 == 0:
-            t = np.array(state["t"][-20:])
+            t = np.diff(state["t"][-21:]).mean() if len(state["t"]) > 20 else now - t0
             log.info(
-                f"{state['n']} frames: {1000 * t.mean():.0f} ms/frame ({1 / t.mean():.1f} Hz max), aligned "
+                f"{state['n']} frames: {1 / t:.1f} Hz, aligned "
                 f"{len(meas['depth'])}/{len(pipe.views)}, nearest {res['clearance'].min():.2f} m"
                 + (f", self-map {self_map.frames} moving frames" if learn_self else "")
             )
@@ -379,8 +403,27 @@ def main():  # noqa: C901 - one node, laid out in order
                 log.error(f"frame failed: {type(e).__name__}: {e}")
             stop.wait(max(0.0, period - (time.monotonic() - t)))
 
+    import queue
+
+    handoff = queue.Queue(maxsize=1)
+
+    def finisher():
+        while not stop.is_set() and rclpy.ok():
+            try:
+                job = handoff.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                finish(*job)
+            except Exception as e:
+                if stop.is_set() or not rclpy.ok():
+                    break
+                log.error(f"frame failed: {type(e).__name__}: {e}")
+
     th = threading.Thread(target=worker, daemon=True)
     th.start()
+    th2 = threading.Thread(target=finisher, daemon=True)
+    th2.start()
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:
@@ -388,6 +431,7 @@ def main():  # noqa: C901 - one node, laid out in order
     finally:
         stop.set()
         th.join(timeout=5)
+        th2.join(timeout=5)
         if learn_self and self_map.frames:
             path = os.path.join(os.environ.get("HOME", "/tmp"), "fisheye_self_map.npz")
             self_map.save(path)
