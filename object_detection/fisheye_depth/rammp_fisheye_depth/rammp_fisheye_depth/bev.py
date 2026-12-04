@@ -279,53 +279,72 @@ def zone_edge(outline, zones, nominal=1.0, band=0.12):
     return edge, inner, c, dirs, rb
 
 
+_ZONE_CACHE = {}
+
+
 def draw_zone(img, grid, outline, zones, nominal=1.0, band=0.12):
     """The parking zone: the outline grown by min(clearance, nominal) per direction; a translucent fill,
-    and its edge as a coloured band where something is within `nominal`."""
+    and its edge as a coloured band where something is within `nominal`. One draw call per colour."""
     import cv2
 
-    ang = zones.angles()
     edge, inner, c, dirs, rb = zone_edge(outline, zones, nominal, band)
-    overlay = img.copy()
-    poly = grid.px(edge).astype(np.int32)
-    cv2.fillPoly(overlay, [poly], (170, 150, 60))
-    cv2.fillPoly(overlay, [grid.px(outline).astype(np.int32)], (0, 0, 0))
-    mask = cv2.fillPoly(np.zeros(img.shape[:2], np.uint8), [poly], 255) > 0
-    mask &= (
-        cv2.fillPoly(
-            np.zeros(img.shape[:2], np.uint8), [grid.px(outline).astype(np.int32)], 255
-        )
-        == 0
-    )
-    img[mask] = (0.75 * img[mask] + 0.25 * overlay[mask]).astype(img.dtype)
-    n = len(ang)
-    for k in range(n):
-        j = (k + 1) % n
-        if zones.clearance[k] >= nominal and zones.clearance[j] >= nominal:
-            seg = np.array([edge[k], edge[j]])
-            cv2.polylines(
-                img,
-                [grid.px(seg).astype(np.int32)],
-                False,
-                (200, 200, 200),
-                1,
-                cv2.LINE_AA,
+    key = (img.shape, id(grid), np.asarray(outline).tobytes())
+    cached = _ZONE_CACHE.get(key)
+    if cached is None:  # the robot's own outline and the tint never change
+        robot = (
+            cv2.fillPoly(
+                np.zeros(img.shape[:2], np.uint8),
+                [grid.px(outline).astype(np.int32)],
+                255,
             )
-            continue
-        quad = np.array([edge[k], edge[j], inner[j], inner[k]])
-        cv2.fillPoly(
-            img,
-            [grid.px(quad).astype(np.int32)],
-            zone_colour(min(zones.clearance[k], zones.clearance[j])),
-            cv2.LINE_AA,
+            > 0
         )
+        tint = np.empty_like(img)
+        tint[:] = (170, 150, 60)
+        _ZONE_CACHE.clear()
+        _ZONE_CACHE[key] = cached = (robot, tint)
+    robot, tint = cached
+    pe = grid.px(edge).astype(np.int32)
+    x0, y0 = np.maximum(pe.min(0), 0)
+    x1, y1 = np.minimum(pe.max(0) + 1, img.shape[1::-1])
+    if x1 > x0 and y1 > y0:  # tint only the zone's bounding box
+        zone = (
+            cv2.fillPoly(np.zeros((y1 - y0, x1 - x0), np.uint8), [pe - (x0, y0)], 255)
+            > 0
+        )
+        zone &= ~robot[y0:y1, x0:x1]
+        roi = img[y0:y1, x0:x1]
+        np.copyto(
+            roi,
+            cv2.addWeighted(roi, 0.75, tint[y0:y1, x0:x1], 0.25, 0),
+            where=zone[..., None],
+        )
+    n = len(edge)
+    nxt = np.roll(np.arange(n), -1)
+    near = np.minimum(zones.clearance, zones.clearance[nxt])
+    free = near >= nominal
+    if free.any():
+        segs = [
+            grid.px(np.array([edge[k], edge[nxt[k]]])).astype(np.int32)
+            for k in np.nonzero(free)[0]
+        ]
+        cv2.polylines(img, segs, False, (200, 200, 200), 1, cv2.LINE_AA)
+    by_colour = {}
+    for k in np.nonzero(~free)[0]:
+        quad = np.array([edge[k], edge[nxt[k]], inner[nxt[k]], inner[k]])
+        by_colour.setdefault(zone_colour(near[k]), []).append(
+            grid.px(quad).astype(np.int32)
+        )
+    for colour, quads in by_colour.items():
+        cv2.fillPoly(img, quads, colour, cv2.LINE_AA)
     k = int(np.argmin(zones.clearance))
     if zones.clearance[k] < nominal:
         p = grid.px(zones.centre + dirs[k] * (rb[k] + c[k] + 0.25))[0]
+        at = (int(p[0]) - 30, int(p[1]) + 5)
         cv2.putText(
             img,
             f"{zones.clearance[k]:.2f} m",
-            (int(p[0]) - 30, int(p[1]) + 5),
+            at,
             cv2.FONT_HERSHEY_SIMPLEX,
             0.5,
             (255, 255, 255),
@@ -335,7 +354,7 @@ def draw_zone(img, grid, outline, zones, nominal=1.0, band=0.12):
         cv2.putText(
             img,
             f"{zones.clearance[k]:.2f} m",
-            (int(p[0]) - 30, int(p[1]) + 5),
+            at,
             cv2.FONT_HERSHEY_SIMPLEX,
             0.5,
             zone_colour(zones.clearance[k]),

@@ -65,7 +65,7 @@ def main():  # noqa: C901 - one node, laid out in order
     from .obstacles import SelfMap
     from .offline import depth_colour
     from .pipeline import Pipeline
-    from .zipdepth import ZipDepth
+    from .zipdepth import TrtZipDepth, ZipDepth
 
     rclpy.init()
     node = rclpy.create_node("fisheye_depth")
@@ -74,6 +74,7 @@ def main():  # noqa: C901 - one node, laid out in order
         for k, v in {
             "calibration": "",
             "zipdepth": "",
+            "engine": "",
             "masks": "",
             "bev_masks": "",
             "robot": "",
@@ -98,9 +99,10 @@ def main():  # noqa: C901 - one node, laid out in order
         }.items()
     }
     log = node.get_logger()
-    for k in ("calibration", "zipdepth"):
-        if not p[k]:
-            raise SystemExit(f"set the {k} parameter")
+    if not p["calibration"] or not (p["zipdepth"] or p["engine"]):
+        raise SystemExit(
+            "set the calibration parameter, and zipdepth (checkpoint) or engine (TensorRT)"
+        )
 
     def read_masks(d):
         return {
@@ -115,7 +117,21 @@ def main():  # noqa: C901 - one node, laid out in order
         read_masks(p["masks"]),
         read_masks(p["bev_masks"]) if p["bev_masks"] else None,
     )
-    net = ZipDepth(p["zipdepth"], fp16=p["fp16"])
+    net = None
+    if p["engine"]:
+        try:
+            net = TrtZipDepth(p["engine"])
+            log.info(f"ZipDepth on TensorRT: {p['engine']}, input {net.shape}")
+        except (
+            Exception
+        ) as e:  # no tensorrt in the image, or an engine from another TensorRT
+            if not p["zipdepth"]:
+                raise
+            log.warn(
+                f"TensorRT engine unusable ({type(e).__name__}: {e}); using PyTorch"
+            )
+    if net is None:
+        net = ZipDepth(p["zipdepth"], fp16=p["fp16"])
     self_map = SelfMap.load(p["self_map"]) if p["self_map"] else SelfMap(outline=poly)
     learn_self = not p["self_map"]
     log.info(
@@ -298,17 +314,15 @@ def main():  # noqa: C901 - one node, laid out in order
         if msg:
             pub_view.publish(msg)
         pub_zone.publish(zone_markers(header, pipe))
-        obs = pipe.zones.obstacle_points(meas["points"])
-        if use is not None and len(obs):
-            obs = obs[~use.is_self(obs)]
-        pub_pts.publish(cloud_xyz(header, obs))
+        pub_pts.publish(cloud_xyz(header, pipe.zones.points))
         pub_near.publish(Float32(data=float(res["clearance"].min())))
         pub_clear.publish(Float32MultiArray(data=[float(x) for x in res["clearance"]]))
-        if (
-            p["publish_views"] and state["n"] % max(1, p["views_every"]) == 0
-        ):  # each camera's central view: its depth, and the upright image it came from
-            for v in pipe.central_views().values():
-                if v.camera in pub_cam:
+        if p["publish_views"]:
+            # each camera's central view (its depth, and the upright image it came from) every views_every
+            # frames, the cameras staggered so no one frame encodes them all
+            every = max(1, p["views_every"])
+            for k, v in enumerate(pipe.central_views().values()):
+                if v.camera in pub_cam and (state["n"] + k) % every == 0:
                     m = jpeg(header, depth_colour(meas, v, (v.width, v.height)), 85)
                     if m:
                         pub_cam[v.camera].publish(m)
@@ -347,6 +361,8 @@ def main():  # noqa: C901 - one node, laid out in order
             try:
                 step()
             except Exception as e:  # keep the node up; the next frame may work
+                if stop.is_set() or not rclpy.ok():
+                    break  # shutting down: the publishers' context is gone
                 log.error(f"frame failed: {type(e).__name__}: {e}")
             stop.wait(max(0.0, period - (time.monotonic() - t)))
 
