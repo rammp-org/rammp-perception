@@ -15,7 +15,8 @@ Publishes, all in base_link:
 Parameters: calibration (calibration.json), zipdepth (checkpoint), masks / bev_masks (folders of <camera>.png),
 robot (rammp-deployments robot config: the outline), self_map (.npz; empty = learn it while /base/odom shows
 the robot moving), rate, views (per camera: 1, 2 or 3; fewer is faster), sweeps, reference_camera,
-image_topic (with {name}), publish_views. Every 20 frames it logs ms per frame and per stage.
+image_topic (with {name}), publish_views (every views_every-th frame), decode_scale (1, 2, 4), gpu_surround.
+Every 20 frames it logs ms per frame and per stage.
 The reference is the floor fit of reference_camera's central view until the scene camera's depth is wired in.
 """
 
@@ -29,6 +30,14 @@ import numpy as np
 # faster: the alignment and most of the frame scale with the view count. With one view per camera the views
 # barely overlap, so each is scaled by its own floor where nothing links it.
 VIEWS = {1: ((0.0,), 120.0), 2: ((-40.0, 40.0), 110.0), 3: ((-50.0, 0.0, 50.0), 100.0)}
+
+# decode_scale -> OpenCV flag: JPEGs decoded straight at 1/2 or 1/4 size, far cheaper than full size and
+# still finer than the views need (a 416 px, 120 deg view from a 640 px wide fisheye).
+DECODE = {
+    1: 1,
+    2: 17,
+    4: 33,
+}  # cv2.IMREAD_COLOR, IMREAD_REDUCED_COLOR_2, IMREAD_REDUCED_COLOR_4
 
 CAMERAS = [
     "fisheye_front_left",
@@ -72,6 +81,9 @@ def main():  # noqa: C901 - one node, laid out in order
             "rate": 5.0,
             "sweeps": 0,
             "views": 1,
+            "decode_scale": 2,
+            "gpu_surround": True,
+            "views_every": 5,
             "reference_camera": "fisheye_front_left",
             "fp16": True,
             "image_topic": "/{name}/image_raw/compressed",
@@ -209,7 +221,9 @@ def main():  # noqa: C901 - one node, laid out in order
         t0 = time.monotonic()
         t_dec0 = time.monotonic()
         images = {
-            c: cv2.imdecode(np.frombuffer(bytes(m.data), np.uint8), cv2.IMREAD_COLOR)
+            c: cv2.imdecode(
+                np.frombuffer(bytes(m.data), np.uint8), DECODE[p["decode_scale"]]
+            )
             for c, (_, m) in got.items()
         }
         t_dec = time.monotonic() - t_dec0
@@ -240,6 +254,7 @@ def main():  # noqa: C901 - one node, laid out in order
                 res=p["res"],
                 bev_masks=bevm,
                 sweeps=p["sweeps"],
+                device="cuda" if p["gpu_surround"] else None,
                 yaws=VIEWS[p["views"]][0],
                 hfov=VIEWS[p["views"]][1],
             )
@@ -269,9 +284,9 @@ def main():  # noqa: C901 - one node, laid out in order
         )
         pub_near.publish(Float32(data=float(res["clearance"].min())))
         pub_clear.publish(Float32MultiArray(data=[float(x) for x in res["clearance"]]))
-        if p[
-            "publish_views"
-        ]:  # each camera's central view: its depth, and the upright image it came from
+        if (
+            p["publish_views"] and state["n"] % max(1, p["views_every"]) == 0
+        ):  # each camera's central view: its depth, and the upright image it came from
             for v in pipe.central_views().values():
                 if v.camera in pub_cam:
                     m = jpeg(header, depth_colour(meas, v, (v.width, v.height)), 85)
