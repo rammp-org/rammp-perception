@@ -15,7 +15,8 @@ Publishes, all in base_link:
 Parameters: calibration (calibration.json), zipdepth (checkpoint), masks / bev_masks (folders of <camera>.png),
 robot (rammp-deployments robot config: the outline), self_map (.npz; empty = learn it while /base/odom shows
 the robot moving), rate, views (per camera: 1, 2 or 3; fewer is faster), sweeps, reference_camera,
-image_topic (with {name}), publish_views (every views_every-th frame), decode_scale (1, 2, 4), gpu_surround.
+image_topic (with {name}), publish_views (every views_every-th frame), decode_scale (1, 2, 4), gpu_surround,
+align ("background": the full alignment in a worker thread, frames use its latest result; or "every_frame").
 Every 20 frames it logs ms per frame and per stage.
 The reference is the floor fit of reference_camera's central view until the scene camera's depth is wired in.
 """
@@ -83,6 +84,7 @@ def main():  # noqa: C901 - one node, laid out in order
             "decode_scale": 2,
             "gpu_surround": True,
             "views_every": 5,
+            "align": "background",
             "reference_camera": "fisheye_front_left",
             "fp16": True,
             "image_topic": "/{name}/image_raw/compressed",
@@ -276,6 +278,7 @@ def main():  # noqa: C901 - one node, laid out in order
                 bev_masks=bevm,
                 sweeps=p["sweeps"],
                 device="cuda" if p["gpu_surround"] else None,
+                align=p["align"],
                 yaws=VIEWS[p["views"]][0],
                 hfov=VIEWS[p["views"]][1],
             )
