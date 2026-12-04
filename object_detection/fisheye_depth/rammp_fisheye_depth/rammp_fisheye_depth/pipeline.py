@@ -65,6 +65,7 @@ class Pipeline:
         sweeps=3,
         device=None,
         align="every_frame",
+        align_period=1.0,
     ):
         """masks: robot masks for depth (white = keep); bev_masks: for the surround view (default: masks).
         ignore: m around the outline where nothing counts as an obstacle (the robot's own frame, feet)."""
@@ -85,9 +86,10 @@ class Pipeline:
         self._pool = None
         self.device = device
         # align: "every_frame", or "background": the full alignment runs in a worker thread on the newest
-        # frame whenever it is free, and every frame uses the latest per-view (a, b). On snorlax's drive the
-        # maps moved 3-7% between keyframes; held ~3.5 s they cost ~2.5 points of median error within 3 m.
-        self.align_mode = align
+        # frame at most every align_period s, and every frame uses the latest per-view (a, b). On snorlax's
+        # drive the maps moved 3-7% between keyframes; held ~3.5 s they cost ~2.5 points of median error
+        # within 3 m. Aligning back to back would compete for the GIL with every frame's own Python work.
+        self.align_mode, self.align_period, self._align_t = align, align_period, -np.inf
         self._params, self._params_info, self._align_job = {}, {}, None
         self._align_pool = None
         self.floor = FloorProjector(
@@ -206,7 +208,13 @@ class Pipeline:
         if job is not None and job.done():
             _, params, links = job.result()
             self._params, self._params_info, self._align_job = params, links, None
-        if self._align_job is None:
+        import time
+
+        now = time.monotonic()
+        if self._align_job is None and (
+            not self._params or now - self._align_t >= self.align_period
+        ):
+            self._align_t = now
             snap = (
                 {n: r.copy() for n, r in rel.items()},
                 {},
@@ -321,7 +329,11 @@ class Pipeline:
 
     def finish(self, measured, self_map=None):
         """Clearance and the surround view from a measured frame; self_map leaves the robot's own parts out."""
+        import time
+
+        t0 = time.perf_counter()
         clearance = self.zones.update(measured["points"], self_map)
+        t1 = time.perf_counter()
         view = compose(
             measured["floor"],
             measured["wsum"],
@@ -330,6 +342,9 @@ class Pipeline:
             self.outline,
             self.zones,
             nominal=self.nominal,
+        )
+        measured["info"].setdefault("timing", {}).update(
+            zones=t1 - t0, compose=time.perf_counter() - t1
         )
         return dict(measured, clearance=clearance.copy(), bev=view)
 

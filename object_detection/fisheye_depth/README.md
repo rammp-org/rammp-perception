@@ -66,17 +66,28 @@ with `trtexec --fp16`. The rfdetr image has no TensorRT, so mount JetPack's
 `/usr/lib/python3.10/dist-packages/tensorrt` and its `libnvinfer*.so.10` / `libnvonnxparser.so.10` into it.
 Its output matches PyTorch's up to an affine map (correlation 0.999), which the per-view alignment absorbs.
 
-On the AGX Orin, one view per camera with background alignment, a frame takes ~103 ms (~10 Hz):
+On the AGX Orin, one view per camera with background alignment, a frame takes ~100 ms (10 Hz), ~113 ms from
+capture to published. Measured with sheppy's other nodes running (the scene segmenter shares the GPU):
 
-| stage                                               | ms  |
-| --------------------------------------------------- | --- |
-| JPEG decode (half size, a thread per camera)        | 7   |
-| ZipDepth, 6 views, TensorRT FP16 (PyTorch FP16: 33) | 16  |
-| reference + alignment                               | 11  |
-| obstacle points                                     | 13  |
-| surround view (GPU)                                 | 13  |
-| zones + drawing                                     | 25  |
-| publishing                                          | 16  |
+| stage                                               | ms    |
+| --------------------------------------------------- | ----- |
+| JPEG decode (half size, a thread per camera)        | 9     |
+| ZipDepth, 6 views, TensorRT FP16 (PyTorch FP16: 33) | 16-28 |
+| reference + applying the latest alignment           | 7     |
+| obstacle points                                     | 8     |
+| surround view (GPU)                                 | 13    |
+| zones                                               | 7     |
+| drawing                                             | 13    |
+| publishing                                          | 15    |
+
+What keeps it there:
+
+- Images are subscribed raw (`cdr.py`): rclpy would otherwise build Python messages from all 180 images a
+  second, holding the GIL, though only the frames processed are needed.
+- The full alignment runs at most every `align_period` (1 s). Back to back, it took the GIL from the
+  frame's own work and made every CPU stage ~2x slower.
+- `pipelined:=true` finishes each frame (zones, drawing, publishing) in a second thread while the next
+  frame's depth runs: ~13 Hz instead of 10, but ~20 ms more delay, since the GPU is then the limit.
 
 ## Offline
 
