@@ -55,7 +55,6 @@ def main():  # noqa: C901 - one node, laid out in order
     from nav_msgs.msg import Odometry
     from rclpy.qos import qos_profile_sensor_data
     from sensor_msgs.msg import CompressedImage, PointCloud2
-    from sensor_msgs_py import point_cloud2
     from std_msgs.msg import Float32, Float32MultiArray, Header
     from visualization_msgs.msg import Marker, MarkerArray
 
@@ -199,6 +198,28 @@ def main():  # noqa: C901 - one node, laid out in order
             o.points.append(Point(x=float(x), y=float(y), z=z))
         return MarkerArray(markers=[m, o])
 
+    from sensor_msgs.msg import PointField
+
+    def cloud_xyz(header, pts):
+        """PointCloud2 (x, y, z float32) straight from the array's bytes: sensor_msgs_py packs point by point
+        in Python, far too slow on the Jetson for tens of thousands of points."""
+        pts = np.ascontiguousarray(pts, np.float32).reshape(-1, 3)
+        fields = [
+            PointField(name=n, offset=4 * k, datatype=PointField.FLOAT32, count=1)
+            for k, n in enumerate("xyz")
+        ]
+        return PointCloud2(
+            header=header,
+            height=1,
+            width=len(pts),
+            fields=fields,
+            is_bigendian=False,
+            point_step=12,
+            row_step=12 * len(pts),
+            data=pts.tobytes(),
+            is_dense=True,
+        )
+
     def jpeg(header, img, q=85):
         ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, q])
         return (
@@ -264,7 +285,10 @@ def main():  # noqa: C901 - one node, laid out in order
         if learn_self and time.monotonic() < moving["until"]:
             self_map.update(pipe.zones.obstacle_points(meas["points"]))
         use = self_map if (not learn_self or self_map.frames >= 30) else None
+        t_fin = time.monotonic()
         res = pipe.finish(meas, use)
+        t_pub = time.monotonic()
+        meas["info"].setdefault("timing", {})["zones+compose"] = t_pub - t_fin
         stamp = max(got.values(), key=lambda v: v[0])[1].header.stamp
         header = Header(stamp=stamp, frame_id=p["base_frame"])
         msg = jpeg(header, res["bev"])
@@ -274,14 +298,7 @@ def main():  # noqa: C901 - one node, laid out in order
         obs = pipe.zones.obstacle_points(meas["points"])
         if use is not None and len(obs):
             obs = obs[~use.is_self(obs)]
-        pub_pts.publish(
-            point_cloud2.create_cloud_xyz32(
-                header,
-                obs.astype(np.float32).tolist()
-                if len(obs) < 200000
-                else obs[::4].tolist(),
-            )
-        )
+        pub_pts.publish(cloud_xyz(header, obs))
         pub_near.publish(Float32(data=float(res["clearance"].min())))
         pub_clear.publish(Float32MultiArray(data=[float(x) for x in res["clearance"]]))
         if (
@@ -296,6 +313,7 @@ def main():  # noqa: C901 - one node, laid out in order
                     if m:
                         pub_vw[v.camera].publish(m)
         dt = time.monotonic() - t0
+        meas["info"]["timing"]["publish"] = time.monotonic() - t_pub
         state["t"].append(dt)
         stages = state.setdefault("stages", {})
         stages.setdefault("decode", []).append(t_dec)

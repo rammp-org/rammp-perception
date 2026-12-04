@@ -108,30 +108,52 @@ class FloorProjector:
         )
         self.size = (h, w)
 
-    def _render_gpu(self, images, ring, smooth, gain_every):
+    def upload(self, images):
+        """The fisheye images as one (cameras, 3, h, w) half tensor on the GPU, in self.cams order."""
         import torch
 
-        h, w = images[self.cams[0]].shape[:2]
+        x = torch.from_numpy(np.stack([images[c] for c in self.cams])).to(self.device)
+        return x.permute(0, 3, 1, 2).half()
+
+    def render_tensor(self, x, alpha=None, ring=(0.5, 2.5), smooth=0.7, gain_every=5):
+        """The GPU blend from uploaded images (upload()); with alpha (n, n, 1) it is composited on the GPU
+        and returned as uint8 (n, n, 3), else as float."""
+        import torch
+
+        h, w = x.shape[-2:]
         if self.size != (h, w):
             self._gpu_grids(h, w)
-        x = torch.from_numpy(np.stack([images[c] for c in self.cams])).to(self.device)
-        x = x.permute(0, 3, 1, 2).half()
         warped = torch.nn.functional.grid_sample(
             x, self._grid, mode="bilinear", padding_mode="zeros", align_corners=True
         )  # (6, 3, n, n)
         if self.frames % gain_every == 0:
             small = (
-                warped.clamp(0, 255).to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
+                warped[:, :, ::4, ::4]
+                .clamp(0, 255)
+                .to(torch.uint8)
+                .permute(0, 2, 3, 1)
+                .cpu()
+                .numpy()
             )
             self._update_gains(
-                {c: small[k] for k, c in enumerate(self.cams)}, ring, smooth, step=4
+                {c: small[k] for k, c in enumerate(self.cams)}, ring, smooth, sub=4
             )
         self.frames += 1
         g = torch.tensor([self.gain[c] for c in self.cams], device=self.device).view(
             -1, 1, 1, 1
         )
-        acc = (warped.float() * g * self._w).sum(0)  # (3, n, n)
-        return acc.permute(1, 2, 0).contiguous().cpu().numpy(), self.wsum
+        acc = (warped.float() * g * self._w).sum(0).permute(1, 2, 0)  # (n, n, 3)
+        if alpha is None:
+            return acc.contiguous().cpu().numpy(), self.wsum
+        if getattr(self, "_alpha_src", None) is not alpha:
+            self._alpha_src = alpha
+            self._alpha = torch.from_numpy(alpha).to(self.device)
+            self._bg = torch.from_numpy(BACKGROUND).to(self.device)
+        out = acc * self._alpha + self._bg * (1 - self._alpha)
+        return out.clamp(0, 255).to(torch.uint8).cpu().numpy(), self.wsum
+
+    def _render_gpu(self, images, ring, smooth, gain_every):
+        return self.render_tensor(self.upload(images), None, ring, smooth, gain_every)
 
     def render(self, images, ring=(0.5, 2.5), smooth=0.7, gain_every=5):
         """Blended floor image (n, n, 3) float, and the total weight (n, n). Exposure is matched per camera
@@ -154,19 +176,20 @@ class FloorProjector:
             acc = acc + im.astype(np.float32) * (self.gain[c] * self.wnorm[c])
         return acc, self.wsum
 
-    def _update_gains(self, warped, ring, smooth, step=1):
+    def _update_gains(self, warped, ring, smooth, step=1, sub=1):
+        """sub: the warped images are already subsampled by this (the grid and weights are not)."""
         g = self.grid
-        r = np.linalg.norm(g.xy(), axis=-1)[::step, ::step]
+        r = np.linalg.norm(g.xy(), axis=-1)[:: step * sub, :: step * sub]
         band = (r > ring[0]) & (r < ring[1])
         cams = list(warped)
         n = len(cams)
         A = np.zeros((n, n))
         gray = {c: warped[c][::step, ::step].mean(-1) for c in cams}
-        wts = {c: self.maps[c][2][::step, ::step] for c in cams}
+        wts = {c: self.maps[c][2][:: step * sub, :: step * sub] for c in cams}
         for i in range(n):
             for j in range(i + 1, n):
                 ov = (wts[cams[i]] > 0.01) & (wts[cams[j]] > 0.01) & band
-                k = int(ov.sum()) * step * step
+                k = int(ov.sum()) * (step * sub) ** 2
                 if k < 500:
                     continue
                 mi, mj, w = (
@@ -322,14 +345,21 @@ def draw_zone(img, grid, outline, zones, nominal=1.0, band=0.12):
 
 
 _ALPHA = {}
+BACKGROUND = np.array([38, 36, 34], np.float32)
 
 
-def compose(floor, wsum, grid, boxes, outline, zones, pad=0.12, fade=0.6, nominal=1.0):
-    """The finished surround view (uint8 BGR). The alpha (seen by a camera, faded with distance, clear of
-    the robot) depends only on the rig and the outline: computed once per grid."""
+def surround_alpha(grid, wsum, outline, pad=0.12, fade=0.6):
+    """(n, n, 1) float32: seen by a camera, faded with distance, clear of the robot. Depends only on the rig
+    and the outline, so it is computed once per grid."""
     import cv2
 
-    key = (id(grid), id(wsum), round(pad, 4), round(fade, 4), outline.tobytes())
+    key = (
+        id(grid),
+        id(wsum),
+        round(pad, 4),
+        round(fade, 4),
+        np.asarray(outline).tobytes(),
+    )
     a = _ALPHA.get(key)
     if a is None:
         seen = cv2.GaussianBlur((wsum > 1e-4).astype(np.float32), (7, 7), 0)
@@ -352,9 +382,17 @@ def compose(floor, wsum, grid, boxes, outline, zones, pad=0.12, fade=0.6, nomina
         a = a.astype(np.float32)
         _ALPHA.clear()
         _ALPHA[key] = a
-    img = np.clip(
-        floor * a + np.array([38, 36, 34], np.float32) * (1 - a), 0, 255
-    ).astype(np.uint8)
+    return a
+
+
+def compose(floor, wsum, grid, boxes, outline, zones, pad=0.12, fade=0.6, nominal=1.0):
+    """The finished surround view (uint8 BGR). A uint8 floor is already blended with the alpha (the GPU
+    path); a float one is blended here."""
+    if floor.dtype == np.uint8:
+        img = floor.copy()
+    else:
+        a = surround_alpha(grid, wsum, outline, pad, fade)
+        img = np.clip(floor * a + BACKGROUND * (1 - a), 0, 255).astype(np.uint8)
     if zones is not None:
         draw_zone(img, grid, outline, zones, nominal)
     if boxes:
