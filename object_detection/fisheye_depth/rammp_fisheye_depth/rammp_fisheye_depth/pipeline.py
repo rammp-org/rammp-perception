@@ -4,7 +4,7 @@ bag and on the robot (reference: the scene camera's stereo depth)."""
 
 import numpy as np
 
-from .align import Aligner, reference_from_floor
+from .align import Aligner, depth_of, reference_from_floor
 from .bev import FloorProjector, Grid, compose, surround_alpha
 from .camera import make_views, sample
 from .obstacles import Zones, points_base
@@ -64,6 +64,7 @@ class Pipeline:
         ignore=0.15,
         sweeps=3,
         device=None,
+        align="every_frame",
     ):
         """masks: robot masks for depth (white = keep); bev_masks: for the surround view (default: masks).
         ignore: m around the outline where nothing counts as an obstacle (the robot's own frame, feet)."""
@@ -83,6 +84,12 @@ class Pipeline:
         self.grid = Grid(half, res)
         self._pool = None
         self.device = device
+        # align: "every_frame", or "background": the full alignment runs in a worker thread on the newest
+        # frame whenever it is free, and every frame uses the latest per-view (a, b). On snorlax's drive the
+        # maps moved 3-7% between keyframes; held ~3.5 s they cost ~2.5 points of median error within 3 m.
+        self.align_mode = align
+        self._params, self._params_info, self._align_job = {}, {}, None
+        self._align_pool = None
         self.floor = FloorProjector(
             cams,
             self.grid,
@@ -187,6 +194,40 @@ class Pipeline:
         t2 = time.perf_counter()
         return self._finish_depth(rel, vimg, keep, reference, t0, t1, t2)
 
+    def _background_align(self, rel, vimg, keep, reference):
+        """This frame's depth from the latest background alignment's (a, b) per view (the reference views
+        from their own fresh metric depth), and a new alignment started on this frame if the worker is free.
+        The very first frame waits for its alignment."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        if self._align_pool is None:
+            self._align_pool = ThreadPoolExecutor(1)
+        job = self._align_job
+        if job is not None and job.done():
+            _, params, links = job.result()
+            self._params, self._params_info, self._align_job = params, links, None
+        if self._align_job is None:
+            snap = (
+                {n: r.copy() for n, r in rel.items()},
+                {},
+                keep,
+                {n: np.array(z) for n, z in reference.items()},
+            )
+            self._align_job = self._align_pool.submit(self.aligner.align, *snap)
+            if not self._params:  # nothing to reuse yet: wait for the first one
+                _, params, links = self._align_job.result()
+                self._params, self._params_info, self._align_job = params, links, None
+        depth = {n: np.asarray(z, float) for n, z in reference.items()}
+        for n, ab in self._params.items():
+            if n in depth or n not in rel:
+                continue
+            z = depth_of(ab, rel[n])
+            z[~keep[n]] = np.nan
+            depth[n] = z
+        return depth, dict(
+            self._params_info, **{n: (0, "reference") for n in reference}
+        )
+
     def _finish_depth(self, rel, vimg, keep, reference, t0, t1, t2):
         import time
 
@@ -205,7 +246,10 @@ class Pipeline:
             reference = {rv.name: z}
             info["reference"] = (rv.name, ab, frac)
         t3 = time.perf_counter()
-        depth, params, links = self.aligner.align(rel, vimg, keep, reference)
+        if self.align_mode == "background":
+            depth, links = self._background_align(rel, vimg, keep, reference)
+        else:
+            depth, params, links = self.aligner.align(rel, vimg, keep, reference)
         info["links"] = links
         t4 = time.perf_counter()
         info["timing"] = {
