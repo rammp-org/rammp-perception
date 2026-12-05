@@ -65,7 +65,12 @@ A deployment publishes them from `transforms/cameras.yaml` instead.
 - `/fisheye_depth/surround/compressed`: the surround view with the zone;
 - `/fisheye_depth/zone`: the zone edge as a marker coloured by distance;
 - `/fisheye_depth/obstacles`: the obstacle points;
-- `/fisheye_depth/<camera>/depth/compressed`: each central view beside its depth;
+- `/fisheye_depth/<camera>/depth/image` and `.../depth/camera_info`: each fisheye's metric depth, 16-bit mm
+  (0 = unknown) at 416 × 256, every frame (`publish_depth`), in the frame `<camera>_depth_view`: the
+  upright pinhole view at the fisheye's centre, which the node puts on `/tf_static`. Foxglove's 3D panel
+  turns each into a point cloud.
+- `/fisheye_depth/<camera>/depth/compressed`: each central view's depth, colourised for viewing, and
+  `.../view/compressed`, the view it came from (every `views_every`-th frame, 5);
 - `/fisheye_depth/nearest` and `/fisheye_depth/clearance`.
 
 Without `self_map`, it learns one while `/base/odom` shows the robot moving, and saves it on exit. A self-map
@@ -124,8 +129,9 @@ What keeps it there:
 ## Recording for the UI
 
 `scripts/record_ui_bag.sh [out dir] [--duration S]`, on the robot, records the six fisheyes, the scene
-camera's colour and depth, the depth node's outputs and the calibration (`/tf_static`, `/tf`, odometry,
-joint states) into one MCAP bag under `~/bags/ui/<date_time>/`: about 30 MB/s. It checks the cameras' rates,
+camera's colour and depth, the depth node's outputs (each fisheye's metric depth included) and the
+calibration (`/tf_static`, `/tf`, odometry, joint states) into one MCAP bag under `~/bags/ui/<date_time>/`:
+about 36 MB/s. It checks the cameras' rates,
 that the depth node publishes (`--no-depth` to record without it) and that `/tf_static`'s fisheye mounts are
 the deployment's `transforms/cameras.yaml` (a `static_tf` started before a pull keeps the old ones) before it
 starts, and lists each topic's count after. `--help` has the rest.
