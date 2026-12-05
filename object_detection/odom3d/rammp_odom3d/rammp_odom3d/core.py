@@ -14,6 +14,10 @@ Inputs per detector result (update) and per camera frame (render):
   depth_mm     HxW uint16 depth registered to color, millimetres (0 = invalid); may be None in render()
   dets         list of dict(kind, score, box[x0,y0,x1,y1], mask HxW bool or callable -> mask)
                kind: COCO name: refrigerator | tv | microwave | dining table | bowl | cup | wine glass
+
+The table (table_source "under_microwave", the default) is not taken from the detector: it is the horizontal surface a
+confirmed microwave stands on, found in the depth (support.SupportGrid) and grown as more of it comes into view. Its
+track never decays, since no detection keeps it alive. table_source "detector" restores the detector's tables.
 """
 
 from __future__ import annotations
@@ -21,6 +25,8 @@ from __future__ import annotations
 import numpy as np
 from scipy.ndimage import binary_erosion
 from scipy.optimize import linear_sum_assignment
+
+from .support import SupportGrid
 
 # kind -> class group. A label flip inside a group never changes a track's id.
 GROUP = {
@@ -62,6 +68,7 @@ DEFAULTS = dict(
     },
     confirm_score={"fridge": 0.5, "microwave": 0.5, "table": 0.3, "small": 0.35},
     birth_hits=3,
+    cut_birth_hits=6,  # a track started from a detection cut by the image side needs this many hits instead
     birth_min_span_s=0.3,
     birth_window_s=1.5,
     gate_m={"fridge": 0.25, "microwave": 0.2, "table": 0.3, "small": 0.12},
@@ -83,6 +90,13 @@ DEFAULTS = dict(
     depth_band={"fridge": 0.6, "microwave": 0.35, "table": 1.0, "small": 0.12},
     max_size={"fridge": 1.4, "microwave": 0.8, "table": 2.5, "small": 0.45},
     max_range_m=5.0,
+    # the table: "under_microwave" (the counter a confirmed microwave stands on, from depth) or "detector"
+    table_source="under_microwave",
+    table_margin_m=0.10,  # around the microwave's footprint, where its counter is looked for
+    table_z_tol_m=0.08,  # the counter's height near the microwave's bottom
+    table_thickness_m=0.04,  # drawn box: the top surface and this much below it
+    table_min_area_m2=0.04,  # smaller flat patches are noise, not a counter
+    support={},  # support.SUPPORT_DEFAULTS overrides
 )
 
 
@@ -180,6 +194,8 @@ class Track:
         "score",
         "max_score",
         "label_shown",
+        "cut_born",  # started from a detection cut by the image side: confirmed on more evidence
+        "surface",  # table from a support surface: dict(z, area, cells, microwave); None for detector tracks
     )
 
     @property
@@ -201,6 +217,11 @@ class Odom3DTracker:
                 self.p[k] = v
         self.tracks: list[Track] = []
         self.next_id = 1
+        self.support = (
+            SupportGrid(self.K, self.p["support"])
+            if self.p["table_source"] == "under_microwave"
+            else None
+        )
 
     # ------------------------------------------------------------ measurements
     def _measure(self, d, depth_mm, T_oc):
@@ -211,7 +232,9 @@ class Odom3DTracker:
         if callable(mask):
             mask = mask()
         b = np.asarray(d["box"], dtype=np.float64)
-        if mask is not None and g == "small" and _area(b) > 0:
+        if (
+            mask is not None and _area(b) > 0
+        ):  # any class: overlapping detections share one label image
             x0, y0 = max(int(b[0]), 0), max(int(b[1]), 0)
             if mask[y0 : int(b[3]) + 1, x0 : int(b[2]) + 1].sum() < 0.25 * _area(b):
                 # mostly overwritten in a shared label image (e.g. a jar's pixels given to the table under it):
@@ -325,8 +348,48 @@ class Odom3DTracker:
             [max(b[0], 0), max(b[1], 0), min(b[2], self.W - 1), min(b[3], self.H - 1)]
         )
 
+    def _project_surface(self, tr, T_co, depth_mm=None):
+        """Box of a surface track's visible part: its cells (top and bottom of the drawn slab) in front of the camera,
+        inside the image and, with depth, not hidden behind something nearer. A long counter seen from close by gets
+        the box of what is in view; (None, None) when nothing of it is. Returns (box, median depth, occluded)."""
+        c = tr.surface["cells"]
+        top = np.column_stack([c, np.full(len(c), tr.hi[2])])
+        P = transform(T_co, np.vstack([top, top - [0, 0, self.p["table_thickness_m"]]]))
+        P = P[P[:, 2] > 0.2]
+        if len(P) < 4:
+            return None, None, False
+        u = self.K[0, 0] * P[:, 0] / P[:, 2] + self.K[0, 2]
+        v = self.K[1, 1] * P[:, 1] / P[:, 2] + self.K[1, 2]
+        inside = (u >= 0) & (u < self.W) & (v >= 0) & (v < self.H)
+        if inside.sum() < 4:
+            return None, None, False
+        u, v, z = u[inside], v[inside], P[inside, 2]
+        if depth_mm is not None:
+            seen = depth_mm[v.astype(int), u.astype(int)] / 1000.0
+            vis = (seen > 0) & (
+                seen > z - np.maximum(0.1, 0.05 * z)
+            )  # nothing nearer than the surface there
+            if vis.sum() < 4:
+                return (
+                    np.array([u.min(), v.min(), u.max(), v.max()]),
+                    float(np.median(z)),
+                    True,
+                )
+            u, v, z = u[vis], v[vis], z[vis]
+        return (
+            np.array([u.min(), v.min(), u.max(), v.max()]),
+            float(np.median(z)),
+            False,
+        )
+
     def _visibility(self, tr, T_co, depth_mm):
         """(unclipped box, in_view, occluded, depth)."""
+        if getattr(tr, "surface", None) is not None:
+            box, z, occ = self._project_surface(tr, T_co, depth_mm)
+            if box is None:
+                return None, False, False, None
+            in_view = 0.2 < z < self.p["max_range_m"] and _area(box) > 100
+            return box, in_view, occ, z
         box, z = self._project_bb(tr.bb, T_co)
         if box is None:
             return None, False, False, None
@@ -352,6 +415,11 @@ class Odom3DTracker:
         p = self.p
         T_oc = np.asarray(T_odom_cam, dtype=np.float64)
         T_co = np.linalg.inv(T_oc)
+        if self.support is not None:
+            # the table comes from the surface under the microwave, never from the detector's "table"
+            dets = [d for d in dets if GROUP.get(d["kind"]) != "table"]
+            if depth_mm is not None:
+                self.support.add(depth_mm, T_oc)
         # 2D NMS per class group before the 3D lift (table top + whole table, microwave window + microwave)
         cand = sorted(
             (
@@ -423,6 +491,8 @@ class Odom3DTracker:
                 if t - tr.first_t > p["birth_window_s"]:
                     tr.p_exist = 0.0
                 continue
+            if tr.surface is not None:
+                continue  # kept by its microwave and the depth, not by detections
             _, in_view, occ, _ = vis[tr.id]
             if in_view and not occ:
                 tr.p_exist *= p["decay"][tr.group]
@@ -434,8 +504,8 @@ class Odom3DTracker:
             side_cut = (m["border"]["l"] or m["border"]["r"]) and m[
                 "group"
             ] != "table"  # tables are usually cut
-            if side_cut and _area(m["box"]) < 0.4 * self.W * self.H:
-                continue  # truncated at the side: centroid is biased; wait for a full view
+            # truncated at the side: the centroid is biased, so such a track must earn cut_birth_hits to be confirmed
+            cut = bool(side_cut and _area(m["box"]) < 0.4 * self.W * self.H)
             thr = (
                 p["birth_score"]["tv"]
                 if m["kind"] == "tv"
@@ -443,7 +513,7 @@ class Odom3DTracker:
             )
             if m["score"] < thr or self._in_shadow(m, vis):
                 continue
-            self._birth(m, t, T_oc)
+            self._birth(m, t, T_oc, cut)
 
         # confirmed tracks are never forgotten: they go dormant (hidden) and a matching detection revives the id
         for tr in self.tracks:
@@ -453,6 +523,57 @@ class Odom3DTracker:
             tr for tr in self.tracks if tr.confirmed or tr.p_exist > p["dormant_p"]
         ]
         self._merge()
+        if self.support is not None:
+            self._tables_under_microwaves(t)
+
+    def _tables_under_microwaves(self, t):
+        """One table track per counter a confirmed microwave stands on, its extent the connected surface at the
+        microwave's bottom height. Two microwaves on one counter share it."""
+        p = self.p
+        for mw in [x for x in self.tracks if x.confirmed and x.group == "microwave"]:
+            if mw.lo is None:
+                continue
+            m = p["table_margin_m"]
+            s = self.support.surface_at(
+                mw.lo[:2] - m, mw.hi[:2] + m, float(mw.lo[2]), p["table_z_tol_m"]
+            )
+            if s is None or s["area"] < p["table_min_area_m2"]:
+                continue
+            lo = np.array([s["lo"][0], s["lo"][1], s["z"] - p["table_thickness_m"]])
+            hi = np.array([s["hi"][0], s["hi"][1], s["z"]])
+            tr = next(
+                (
+                    x
+                    for x in self.tracks
+                    if x.surface is not None
+                    and (
+                        x.surface["microwave"] == mw.id
+                        or (
+                            aabb_gap(x.lo[:2], x.hi[:2], lo[:2], hi[:2]) == 0.0
+                            and abs(x.hi[2] - hi[2]) < p["table_z_tol_m"]
+                        )
+                    )
+                ),
+                None,
+            )
+            if tr is None:
+                tr = Track()
+                tr.id, self.next_id = self.next_id, self.next_id + 1
+                tr.group, tr.first_t, tr.hits = "table", t, 0
+                tr.P = np.full(3, 1e-4)
+                tr.hist, tr.label_shown, tr.bb = {}, None, None
+                tr.cut_born = False
+                tr.score = tr.max_score = 0.0
+                self.tracks.append(tr)
+            tr.lo, tr.hi = lo, hi
+            tr.c, tr.size = (lo + hi) / 2, np.maximum(hi - lo, 0.03)
+            tr.surface = dict(
+                z=s["z"], area=s["area"], cells=s["cells"], microwave=mw.id
+            )
+            tr.confirmed, tr.p_exist = True, 1.0
+            tr.hits += 1
+            tr.last_hit_t = t
+            tr.score = tr.max_score = max(tr.max_score, float(mw.max_score))
 
     def _in_shadow(self, m, vis):
         """A same-group box inside a live track's projection is that object again (e.g. depth through a glass door)."""
@@ -465,7 +586,7 @@ class Odom3DTracker:
                 return True
         return False
 
-    def _birth(self, m, t, T_oc):
+    def _birth(self, m, t, T_oc, cut=False):
         tr = Track()
         tr.id = self.next_id
         self.next_id += 1
@@ -477,6 +598,8 @@ class Odom3DTracker:
         tr.hist = {}
         self._vote(tr, m)
         tr.confirmed, tr.score, tr.label_shown = False, m["score"], None
+        tr.surface = None
+        tr.cut_born = cut
         tr.max_score = m["score"] if m["kind"] != "tv" else 0.0
         self.tracks.append(tr)
 
@@ -540,7 +663,7 @@ class Odom3DTracker:
         )
         if (
             not tr.confirmed
-            and tr.hits >= p["birth_hits"]
+            and tr.hits >= (p["cut_birth_hits"] if tr.cut_born else p["birth_hits"])
             and t - tr.first_t >= p["birth_min_span_s"]
             and tr.max_score >= need
         ):
