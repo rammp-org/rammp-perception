@@ -4,8 +4,9 @@
 # at camera rate (15 Hz on flatbot) with boxes re-projected from wheel odometry between detections.
 # On the flatbot bags (RF-DETR S at 5 Hz): 1 id per physical object and 0 id switches over ~50 s each, vs 11-12 ids
 # per object and 127-131 switches for the deployed ByteTrack; CPU only: per detection ~4 ms on a desktop, 13-20 ms
-# (p95 ~31 ms) on the Jetson Orin with the stack running; <1 ms per frame. The table is the counter under a confirmed
-# microwave, from depth (tracker_params table_source: detector for the detector's tables).
+# (p95 ~31 ms) on the Jetson Orin with the stack running; <1 ms per frame. Tables: the counter under a confirmed
+# microwave, from depth, and the detector's other tables standing on the floor at their surface's height
+# (tracker_params table_source: under_microwave for the counter only). A cup on a food container is the container.
 # Needs depth registered to color, and TF odom <- camera at image stamps (or camera_extrinsic, see below).
 id: object_tracker_odom3d
 implements: object_tracker

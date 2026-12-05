@@ -15,9 +15,18 @@ Inputs per detector result (update) and per camera frame (render):
   dets         list of dict(kind, score, box[x0,y0,x1,y1], mask HxW bool or callable -> mask)
                kind: COCO name: refrigerator | tv | microwave | dining table | bowl | cup | wine glass
 
-The table (table_source "under_microwave", the default) is not taken from the detector: it is the horizontal surface a
-confirmed microwave stands on, found in the depth (support.SupportGrid) and grown as more of it comes into view. Its
-track never decays, since no detection keeps it alive. table_source "detector" restores the detector's tables.
+Tables (table_source "both", the default) come two ways:
+  * the counter a confirmed microwave stands on: the horizontal surface under it, found in the depth
+    (support.SupportGrid) and grown as more of it comes into view. Its track never decays, since no detection keeps it
+    alive. A detector "table" on that counter is the counter, never a second table.
+  * any other table the detector sees (a dining table across the room): tracked from its detections like any object,
+    then grounded: its top is the support surface under its footprint where the depth has one, and its 3D box runs
+    from the floor to that top. The mask's own depth (top, legs and the floor between them) put it in mid-air.
+"under_microwave" keeps only the first, "detector" only the detector's tables, ungrounded.
+
+Cups and food containers share one class group, and a food container wins over a cup on it: a box mostly inside a
+food container's box (the detector boxes a bowl's rim again, and calls it a cup too) is that container, and a cup
+track on a container track is merged into the container.
 """
 
 from __future__ import annotations
@@ -90,14 +99,26 @@ DEFAULTS = dict(
     depth_band={"fridge": 0.6, "microwave": 0.35, "table": 1.0, "small": 0.12},
     max_size={"fridge": 1.4, "microwave": 0.8, "table": 2.5, "small": 0.45},
     max_range_m=5.0,
-    # the table: "under_microwave" (the counter a confirmed microwave stands on, from depth) or "detector"
-    table_source="under_microwave",
+    # small objects: a box at least this much inside another's (smaller over larger) is that object again; the
+    # larger box is kept, a food container if either says so (bag cheese-stab-20261205-175030: the bowl's rim, boxed
+    # again and called a cup too, became the container track at 8 cm, and the whole bowl a new container every few s)
+    small_contain=0.6,
+    small_merge_m=0.10,  # small tracks closer than this (or half their size) in the floor plane are one object
+    container_vote_frac=0.3,  # a small track with this share of food-container votes is a food container
+    # tables: "both" (the counter under a confirmed microwave, from depth, and the detector's other tables, grounded),
+    # "under_microwave" (the counter only) or "detector" (the detector's tables only, ungrounded)
+    table_source="both",
     table_margin_m=0.30,  # around the microwave's footprint, where its counter is looked for (wide enough to reach past
     # the stereo shadow beside it: with 0.10 the counter beside the microwave joined only after 13 s, bag 2026-12-05_111343)
     table_z_tol_m=0.08,  # the counter's height near the microwave's bottom
     table_thickness_m=0.04,  # drawn box: the top surface and this much below it
     table_min_area_m2=0.04,  # smaller flat patches are noise, not a counter
     table_period_s=1.0,  # a found table is regrown at most this often, a missing one looked for 4x as often
+    table_top_m=(
+        0.45,
+        1.15,
+    ),  # odom z a detector table's top may have; its surface is looked for in this range
+    table_on_counter_m=0.15,  # a detector table this close to a counter's height and touching it is that counter
     support={},  # support.SUPPORT_DEFAULTS overrides
 )
 
@@ -198,6 +219,7 @@ class Track:
         "label_shown",
         "cut_born",  # started from a detection cut by the image side: confirmed on more evidence
         "surface",  # table from a support surface: dict(z, area, cells, microwave); None for detector tracks
+        "ground",  # a detector table's top from the support surface: dict(z, lo, hi); None until found
     )
 
     @property
@@ -219,11 +241,17 @@ class Odom3DTracker:
                 self.p[k] = v
         self.tracks: list[Track] = []
         self.next_id = 1
-        # microwave id -> when its table was last looked for
+        # microwave id -> when its table was last looked for; detector table id -> when its top was last looked for
         self._table_t: dict[int, float] = {}
+        self._ground_t: dict[int, float] = {}
+        if self.p["table_source"] not in ("both", "under_microwave", "detector"):
+            raise ValueError(
+                "table_source %r: 'both', 'under_microwave' or 'detector'"
+                % self.p["table_source"]
+            )
         self.support = (
             SupportGrid(self.K, self.p["support"])
-            if self.p["table_source"] == "under_microwave"
+            if self.p["table_source"] != "detector"
             else None
         )
 
@@ -419,11 +447,11 @@ class Odom3DTracker:
         p = self.p
         T_oc = np.asarray(T_odom_cam, dtype=np.float64)
         T_co = np.linalg.inv(T_oc)
-        if self.support is not None:
+        if self.p["table_source"] == "under_microwave":
             # the table comes from the surface under the microwave, never from the detector's "table"
             dets = [d for d in dets if GROUP.get(d["kind"]) != "table"]
-            if depth_mm is not None:
-                self.support.add(depth_mm, T_oc)
+        if self.support is not None and depth_mm is not None:
+            self.support.add(depth_mm, T_oc)
         # 2D NMS per class group before the 3D lift (table top + whole table, microwave window + microwave)
         cand = sorted(
             (
@@ -445,8 +473,19 @@ class Odom3DTracker:
                 for k in kept
             ):
                 kept.append(d)
+        kept = self._small_containment(kept)
         meas = [
             m for m in (self._measure(d, depth_mm, T_oc) for d in kept) if m is not None
+        ]
+        # a detector table on the counter under a microwave is that counter (its surface track), never a second table
+        meas = [
+            m
+            for m in meas
+            if not (
+                m["group"] == "table"
+                and m["lo"] is not None
+                and self._on_counter(m["lo"], m["hi"])
+            )
         ]
         vis = {tr.id: self._visibility(tr, T_co, depth_mm) for tr in self.tracks}
 
@@ -455,8 +494,8 @@ class Odom3DTracker:
         for a, tr in enumerate(self.tracks):
             pbox = vis[tr.id][0]
             for b, m in enumerate(meas):
-                if m["group"] != tr.group:
-                    continue
+                if m["group"] != tr.group or tr.surface is not None:
+                    continue  # a surface table's box comes from the depth, never from a detection
                 io = iou(self._clip(pbox), m["box"]) if pbox is not None else 0.0
                 cost = None
                 if m["c"] is not None:
@@ -531,6 +570,8 @@ class Odom3DTracker:
         self._merge()
         if self.support is not None:
             self._tables_under_microwaves(t)
+            if self.p["table_source"] == "both":
+                self._ground_tables(t)
 
     def _tables_under_microwaves(self, t):
         """One table track per counter a confirmed microwave stands on, its extent the connected surface at the
@@ -579,6 +620,7 @@ class Odom3DTracker:
                 tr.P = np.full(3, 1e-4)
                 tr.hist, tr.label_shown, tr.bb = {}, None, None
                 tr.cut_born = False
+                tr.ground = None
                 tr.score = tr.max_score = 0.0
                 self.tracks.append(tr)
             tr.lo, tr.hi = lo, hi
@@ -590,6 +632,95 @@ class Odom3DTracker:
             tr.hits += 1
             tr.last_hit_t = t
             tr.score = tr.max_score = max(tr.max_score, float(mw.max_score))
+
+    def _ground_tables(self, t):
+        """The detector's tables (not the counter): the top is the support surface under the track's footprint, and
+        the 3D box runs from the floor (odom z = 0) to it, over the footprint and the surface. The surface is looked
+        for every table_period_s per track and applied after every update, since each detection moves the extent. A
+        table whose top is a counter's surface is that counter and is dropped."""
+        p = self.p
+        zlo, zhi = p["table_top_m"]
+        live = {tr.id for tr in self.tracks}
+        self._ground_t = {k: v for k, v in self._ground_t.items() if k in live}
+        drop = set()
+        for tr in self.tracks:
+            if tr.group != "table" or tr.surface is not None or tr.lo is None:
+                continue
+            if t - self._ground_t.get(tr.id, -1e9) >= p["table_period_s"]:
+                self._ground_t[tr.id] = t
+                # the strongest surface under the footprint at any table height (surface_at picks the layer)
+                s = self.support.surface_at(
+                    tr.lo[:2], tr.hi[:2], (zlo + zhi) / 2, (zhi - zlo) / 2
+                )
+                if s is not None and s["area"] >= p["table_min_area_m2"]:
+                    tr.ground = dict(
+                        z=float(s["z"]), lo=s["lo"][:2].copy(), hi=s["hi"][:2].copy()
+                    )
+            g = tr.ground
+            if g is not None:
+                if self._on_counter(np.r_[g["lo"], g["z"]], np.r_[g["hi"], g["z"]]):
+                    drop.add(tr.id)
+                    continue
+                lo_xy, hi_xy = (
+                    np.minimum(tr.lo[:2], g["lo"]),
+                    np.maximum(tr.hi[:2], g["hi"]),
+                )
+                top = g["z"]
+            else:  # no surface yet: the detection's own top, kept to a table's height
+                if self._on_counter(tr.lo, tr.hi):
+                    drop.add(tr.id)
+                    continue
+                lo_xy, hi_xy = tr.lo[:2], tr.hi[:2]
+                top = float(np.clip(tr.hi[2], zlo, zhi))
+            tr.lo, tr.hi = np.r_[lo_xy, 0.0], np.r_[hi_xy, top]
+            tr.c, tr.size = (tr.lo + tr.hi) / 2, np.maximum(tr.hi - tr.lo, 0.03)
+        if drop:
+            self.tracks = [tr for tr in self.tracks if tr.id not in drop]
+
+    def _small_containment(self, dets):
+        """Small objects: a box mostly inside a larger one is that object again (a bowl's rim boxed a second time, often
+        as a cup). The larger box is kept, and it is a food container if either box says so."""
+        small = sorted(
+            (d for d in dets if GROUP[d["kind"]] == "small"),
+            key=lambda d: -_area(d["box"]),
+        )
+        kept = []
+        for d in small:
+            big = next(
+                (
+                    k
+                    for k in kept
+                    if containment(d["box"], k["box"]) > self.p["small_contain"]
+                ),
+                None,
+            )
+            if big is None:
+                kept.append(dict(d))
+            elif d["kind"] == "bowl" and big["kind"] != "bowl":
+                big["kind"], big["score"] = "bowl", max(big["score"], d["score"])
+        out = [d for d in dets if GROUP[d["kind"]] != "small"]
+        return out + kept
+
+    def _on_counter(self, lo, hi):
+        """Is a table with this extent (odom) the counter under a microwave? It is when it touches a counter (surface)
+        table near its height, or a microwave track's footprint near the microwave's bottom (before the counter's
+        surface is found: a microwave is detected and its counter grown over the first second or so)."""
+        tol = self.p["table_on_counter_m"]
+        for tr in self.tracks:
+            if tr.lo is None or tr.p_exist <= 0:
+                continue
+            if tr.surface is not None:
+                ref = tr.hi[2]
+            elif tr.group == "microwave":
+                ref = tr.lo[2]
+            else:
+                continue
+            if (
+                aabb_gap(lo[:2], hi[:2], tr.lo[:2], tr.hi[:2]) == 0.0
+                and abs(hi[2] - ref) < tol
+            ):
+                return True
+        return False
 
     def _in_shadow(self, m, vis):
         """A same-group box inside a live track's projection is that object again (e.g. depth through a glass door)."""
@@ -639,6 +770,7 @@ class Odom3DTracker:
         self._vote(tr, m)
         tr.confirmed, tr.score, tr.label_shown = False, m["score"], None
         tr.surface = None
+        tr.ground = None
         tr.cut_born = cut
         tr.max_score = m["score"] if m["kind"] != "tv" else 0.0
         self.tracks.append(tr)
@@ -718,15 +850,17 @@ class Odom3DTracker:
                 A, B = conf[a], conf[b]
                 if A.group != B.group or A.id in drop or B.id in drop:
                     continue
+                if A.surface is not None or B.surface is not None:
+                    continue  # the counter is kept by its microwave; a detector table on it is dropped in _ground_tables
                 if A.group in LARGE:
                     same = aabb_iou2d(A.lo, A.hi, B.lo, B.hi) > 0.2 or (
                         aabb_gap(A.lo[:2], A.hi[:2], B.lo[:2], B.hi[:2]) == 0.0
                         and (_inside(A.c, B.lo, B.hi) or _inside(B.c, A.lo, A.hi))
                     )
-                else:
-                    same = np.linalg.norm((A.c - B.c)[:2]) < 0.5 * max(
-                        np.max(A.size[:2]), np.max(B.size[:2]), 0.1
-                    )
+                else:  # a cup on or in a food container is part of it
+                    same = aabb_gap(
+                        A.lo[:2], A.hi[:2], B.lo[:2], B.hi[:2]
+                    ) == 0.0 or np.linalg.norm((A.c - B.c)[:2]) < self._small_r(A, B)
                 if same and abs(A.c[2] - B.c[2]) < 0.5 * max(
                     A.size[2], B.size[2], 0.15
                 ):
@@ -748,16 +882,37 @@ class Odom3DTracker:
                 c.group == t_.group
                 and c.id not in drop
                 and np.linalg.norm((c.c - t_.c)[:2])
-                < 0.5 * max(np.max(c.size[:2]), 0.1)
+                < (
+                    self._small_r(c, t_)
+                    if c.group == "small"
+                    else 0.5 * max(np.max(c.size[:2]), 0.1)
+                )
                 for c in conf
             ):
                 drop.add(t_.id)
         if drop:
             self.tracks = [t for t in self.tracks if t.id not in drop]
 
+    def _small_r(self, A, B):
+        """Floor-plane distance within which two small tracks are one object."""
+        return max(
+            self.p["small_merge_m"], 0.5 * max(np.max(A.size[:2]), np.max(B.size[:2]))
+        )
+
     def label(self, tr):
         if tr.group in GROUP_LABEL:
             return GROUP_LABEL[tr.group]
+        total = sum(tr.hist.values())
+        if (
+            tr.group == "small"
+            and total > 0
+            and tr.hist.get("food container", 0.0)
+            >= self.p["container_vote_frac"] * total
+        ):
+            tr.label_shown = (
+                "food container"  # the main object: a cup seen on it is the container
+            )
+            return tr.label_shown
         best = max(tr.hist, key=tr.hist.get)
         if tr.label_shown is None or (
             best != tr.label_shown
