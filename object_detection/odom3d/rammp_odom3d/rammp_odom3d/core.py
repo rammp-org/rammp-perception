@@ -513,6 +513,8 @@ class Odom3DTracker:
             )
             if m["score"] < thr or self._in_shadow(m, vis):
                 continue
+            if cut and self._near_track(m, vis):
+                continue  # a cut box over a known object is that object seen in part, not a new one
             self._birth(m, t, T_oc, cut)
 
         # confirmed tracks are never forgotten: they go dormant (hidden) and a matching detection revives the id
@@ -583,6 +585,30 @@ class Odom3DTracker:
                 continue
             pb = self._clip(v[0])
             if containment(m["box"], pb) > 0.7 and _area(m["box"]) <= 1.2 * _area(pb):
+                return True
+        return False
+
+    def _near_track(self, m, vis, frac=0.2):
+        """A same-group confirmed track near a box cut by the image side: within the group's max object size in 3D, or
+        its projection overlapping the box by frac of the smaller one. A cut box's 3D centre is biased toward the visible
+        part (and so may the track's be, if it too was born cut), so it can miss the track's gate though it is that object.
+        Close up the track can even project wholly outside the image (2026-12-05_113842: 0.67 m off)."""
+        lim = self.p["max_size"][m["group"]]
+        for tr in self.tracks:
+            if tr.group != m["group"] or not tr.confirmed:
+                continue
+            if (
+                tr.c is not None
+                and m["c"] is not None
+                and np.linalg.norm(tr.c - m["c"]) < lim
+            ):
+                return True
+            v = vis.get(tr.id)
+            if (
+                v is not None
+                and v[0] is not None
+                and containment(m["box"], self._clip(v[0])) > frac
+            ):
                 return True
         return False
 

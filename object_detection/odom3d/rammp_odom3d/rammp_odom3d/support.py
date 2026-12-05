@@ -16,11 +16,12 @@ SUPPORT_DEFAULTS = dict(
     res=0.03,  # m, grid cell
     z_range=(0.2, 1.6),  # odom z of the surfaces kept
     z_bin=0.02,  # m, height histogram bin
-    step=4,  # depth pixels sampled every step x step
+    step=2,  # depth pixels sampled every step x step (4 misses a counter top seen almost edge-on: a strip ~8 px tall)
     max_depth=4.0,  # m
-    min_up=0.97,  # |normal z| of an upward point
+    min_up=0.9,  # |normal z| of an upward point (~25 deg: depth noise tilts the normals of a surface seen at a grazing angle)
     max_jump=0.05,  # second difference of inverse depth beyond this fraction of it: a depth edge, not a surface
     min_votes=4.0,  # votes near a height for a cell to be on a surface
+    min_frac=0.0,  # and at least this share of the cell's votes: a horizontal surface's points sit at one height
     forget=0.998,  # per update: old votes fade, so moved things drop out
     max_extent=4.0,  # m, a surface grows at most this far from its seed
 )
@@ -122,7 +123,10 @@ class SupportGrid:
 
         def on(c):
             a = self.cells.get(c)
-            return a is not None and a[a0:a1].sum() >= p["min_votes"]
+            if a is None:
+                return False
+            v = a[a0:a1].sum()
+            return v >= p["min_votes"] and v >= p["min_frac"] * a.sum()
 
         seeds = [
             (i, j) for i in range(i0, i1 + 1) for j in range(j0, j1 + 1) if on((i, j))
