@@ -22,6 +22,7 @@ setup(
             "fisheye_mounts = rammp_fisheye_depth.mounts_node:main",
             "fisheye_surround_offline = rammp_fisheye_depth.offline:main",
             "fisheye_depth_node = rammp_fisheye_depth.node:main",
+            "build_engine = rammp_fisheye_depth.engine:main",
         ]
     },
 )

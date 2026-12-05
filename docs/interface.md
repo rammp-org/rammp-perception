@@ -333,20 +333,21 @@ distance to the outline. About 5 Hz on the Orin with the stack running.
 
 ### Parameters
 
-| Parameter                       | Default                              | Meaning                                                                   |
-| ------------------------------- | ------------------------------------ | ------------------------------------------------------------------------- |
-| `calibration`                   | (required)                           | the fisheyes' intrinsics and mounts (`calibration.json`)                  |
-| `masks` / `bev_masks`           | none                                 | folders of `<camera>.png`, the robot's own parts (white = keep)           |
-| `robot`                         | none                                 | rammp-deployments robot config: the chair's boxes                         |
-| `self_map`                      | learned                              | the robot's own parts (`.npz`); learned while moving if empty             |
-| `rate`                          | 5.0                                  | frames a second at most                                                   |
-| `views`                         | 1                                    | views per fisheye (2 or 3: wider, slower)                                 |
-| `publish_depth`                 | true                                 | the metric depth topics                                                   |
-| `publish_views` / `views_every` | true / 5                             | the colourised depth and view images, every n-th frame                    |
-| `scene_depth_topic`             | `/scene_camera/depth/image_rect_raw` | `""`: no scene camera, the reference camera's floor fit only              |
-| `scene_points`                  | `floor`                              | `all`: fit views to every scene point, not just the floor's               |
-| `floor_auto` / `floor_z`        | true / 0.0                           | measure the floor's height at start-up (searched ±0.3 m around `floor_z`) |
-| `engine`                        | none                                 | a ZipDepth TensorRT engine instead of PyTorch                             |
+| Parameter                       | Default                              | Meaning                                                                    |
+| ------------------------------- | ------------------------------------ | -------------------------------------------------------------------------- |
+| `calibration`                   | (required)                           | the fisheyes' intrinsics and mounts (`calibration.json`)                   |
+| `masks` / `bev_masks`           | none                                 | folders of `<camera>.png`, the robot's own parts (white = keep)            |
+| `robot`                         | none                                 | rammp-deployments robot config: the chair's boxes                          |
+| `self_map`                      | learned                              | the robot's own parts (`.npz`); learned while moving if empty              |
+| `rate`                          | 5.0                                  | frames a second at most                                                    |
+| `views`                         | 1                                    | views per fisheye (2 or 3: wider, slower)                                  |
+| `publish_depth`                 | true                                 | the metric depth topics                                                    |
+| `publish_views` / `views_every` | true / 5                             | the colourised depth and view images, every n-th frame                     |
+| `scene_depth_topic`             | `/scene_camera/depth/image_rect_raw` | `""`: no scene camera, the reference camera's floor fit only               |
+| `scene_points`                  | `floor`                              | `all`: fit views to every scene point, not just the floor's                |
+| `floor_auto` / `floor_z`        | true / 0.0                           | measure the floor's height at start-up (searched ±0.3 m around `floor_z`)  |
+| `engine_cache`                  | none (fragment: `/cache/engines`)    | TensorRT engine cache, built there on first start (~6 min); mount a volume |
+| `engine`                        | none                                 | a ZipDepth TensorRT engine file instead of the cache's                     |
 
 The rest (`align`, `align_period`, `pipelined`, `decode_scale`, `scene_max_skew`, ...) are in
 [`object_detection/fisheye_depth/README.md`](https://github.com/rammp-org/rammp-perception/blob/dev/object_detection/fisheye_depth/README.md).

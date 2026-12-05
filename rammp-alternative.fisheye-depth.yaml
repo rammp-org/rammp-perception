@@ -1,7 +1,9 @@
 # Metric depth for the six fisheyes, the obstacle clearance around the chair and a surround view, from ZipDepth
 # (relative depth per fisheye) made metric by the scene camera's stereo depth: its floor points scale the views
 # they reach, and the floor's height it measures at start-up scales the others. About 5 Hz on the Orin with the
-# stack running (GPU: ZipDepth, ~33 ms a frame in PyTorch FP16), ~200 ms from capture to published.
+# stack running, ~200 ms from capture to published. GPU: ZipDepth on TensorRT, ~13 ms a frame for the six views.
+# The first start exports and builds its engine into the volume (~6 min, publishing nothing meanwhile); later
+# starts reuse it. Without the volume it runs in PyTorch FP16 (~36 ms).
 #
 # Needs the robot's config at /config/robot (the manifest mounts config/robots/current there for the nodes that
 # read it), with:
@@ -25,6 +27,7 @@ container:
   user: "1000:1000"
   volumes:
     - ./config/robots/current:/config/robot:ro
+    - fisheye_depth_engines:/cache/engines
   environment:
     ROS_DOMAIN_ID: "0"
     HOME: /tmp
@@ -33,6 +36,7 @@ params:
   masks: /config/robot/fisheye/masks
   bev_masks: /config/robot/fisheye/bev_masks
   robot: /config/robot
+  engine_cache: /cache/engines
   rate: 5.0
   views: 1
   publish_depth: true

@@ -96,26 +96,37 @@ stamps through `odom_frame` on TF. Every 20 frames the log says which views the 
 The fisheye mounts come from `calibration`, not TF, so a deployment's `static_tf` that has not yet picked
 up a new `cameras.yaml` (it reads it once, at start-up) doesn't put the depth in the wrong place.
 
-`-p engine:=<file.engine>` runs ZipDepth as a TensorRT engine (`TrtZipDepth`) instead of PyTorch; `zipdepth`
-is then only the fallback. Build it on the Jetson from the ONNX export (input `image`, RGB 0-1, output `depth`)
-with `trtexec --fp16`. The rfdetr image has no TensorRT, so mount JetPack's
-`/usr/lib/python3.10/dist-packages/tensorrt` and its `libnvinfer*.so.10` / `libnvonnxparser.so.10` into it.
-Its output matches PyTorch's up to an affine map (correlation 0.999), which the per-view alignment absorbs.
+**TensorRT** (`engine.py`). With `-p engine_cache:=/cache/engines` (the fragment's; mount a volume there) the
+node runs ZipDepth as a TensorRT engine for all of a frame's views in one static batch, FP16: 13 ms for the six
+views on the AGX Orin, against 36 ms in PyTorch FP16 (19 ms for a batch-1 engine run six times). The engine is
+specific to the checkpoint, the TensorRT version, the batch and the view size, and its file name records all
+four. A node that finds none builds it on start: it exports ZipDepth to ONNX (input `image`, RGB 0-1; output
+`depth`) and builds it, ~6 min on the Orin, publishing nothing meanwhile; every later start loads it in seconds.
+To build it ahead of time:
+
+```bash
+docker run --rm --runtime nvidia -v fisheye_depth_engines:/cache/engines \
+  --entrypoint /ros_entrypoint.sh ghcr.io/rammp-org/rammp-perception/fisheye_depth:<tag> \
+  ros2 run rammp_fisheye_depth build_engine
+```
+
+Its depth matches PyTorch's (correlation 0.9999). Without a usable engine the node runs PyTorch and logs why;
+`-p engine:=<file>` names an engine file directly.
 
 On the AGX Orin, one view per camera with background alignment, a frame takes ~100 ms (10 Hz), ~113 ms from
 capture to published. Measured with sheppy's other nodes running (the scene segmenter shares the GPU):
 
-| stage                                               | ms    |
-| --------------------------------------------------- | ----- |
-| JPEG decode (half size, a thread per camera)        | 9     |
-| ZipDepth, 6 views, TensorRT FP16 (PyTorch FP16: 33) | 16-28 |
-| reference + applying the latest alignment           | 7     |
-| scene camera depth to points, motion compensated    | 5-8   |
-| obstacle points                                     | 8     |
-| surround view (GPU)                                 | 13    |
-| zones                                               | 7     |
-| drawing                                             | 13    |
-| publishing                                          | 15    |
+| stage                                                       | ms  |
+| ----------------------------------------------------------- | --- |
+| JPEG decode (half size, a thread per camera)                | 9   |
+| ZipDepth, 6 views, TensorRT FP16 batch 6 (PyTorch FP16: 36) | 13  |
+| reference + applying the latest alignment                   | 7   |
+| scene camera depth to points, motion compensated            | 5-8 |
+| obstacle points                                             | 8   |
+| surround view (GPU)                                         | 13  |
+| zones                                                       | 7   |
+| drawing                                                     | 13  |
+| publishing                                                  | 15  |
 
 What keeps it there:
 

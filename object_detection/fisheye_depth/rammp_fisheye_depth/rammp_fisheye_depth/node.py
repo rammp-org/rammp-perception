@@ -120,6 +120,7 @@ def main():  # noqa: C901 - one node, laid out in order
             # the image bakes the checkpoint in and names it in ZIPDEPTH_CHECKPOINT
             "zipdepth": os.environ.get("ZIPDEPTH_CHECKPOINT", ""),
             "engine": "",
+            "engine_cache": "",
             "masks": "",
             "bev_masks": "",
             "robot": "",
@@ -176,10 +177,27 @@ def main():  # noqa: C901 - one node, laid out in order
         read_masks(p["bev_masks"]) if p["bev_masks"] else None,
     )
     net = None
-    if p["engine"]:
+    engine = p["engine"]
+    if not engine and p["engine_cache"] and p["zipdepth"]:
+        # the engine for this checkpoint, TensorRT and batch from the cache volume, built there once first (a
+        # few minutes, during which nothing is published) when there is none
         try:
-            net = TrtZipDepth(p["engine"])
-            log.info(f"ZipDepth on TensorRT: {p['engine']}, input {net.shape}")
+            from .engine import ensure_engine
+
+            engine = ensure_engine(
+                p["zipdepth"],
+                p["engine_cache"],
+                batch=len(CAMERAS) * len(VIEWS[p["views"]][0]),
+                log=log.info,
+            )
+        except Exception as e:  # no TensorRT in the image, or the build failed: PyTorch
+            log.warn(
+                f"no TensorRT engine ({type(e).__name__}: {e} at {where(e)}); using PyTorch"
+            )
+    if engine:
+        try:
+            net = TrtZipDepth(engine)
+            log.info(f"ZipDepth on TensorRT: {engine}, input {net.shape}")
         except (
             Exception
         ) as e:  # no tensorrt in the image, or an engine from another TensorRT
