@@ -1,6 +1,7 @@
 """One frame of the six fisheyes -> metric depth per view, obstacle clearance around the robot, and the surround
 view. The depth network, the reference and the robot are passed in, so the same pipeline runs offline on a
-bag and on the robot (reference: the scene camera's stereo depth)."""
+bag and on the robot. The reference is the scene camera's stereo depth as points in base_link (scene.py), or
+metric depth maps per view, or, without either, the reference camera's floor fit."""
 
 import numpy as np
 
@@ -8,6 +9,7 @@ from .align import Aligner, depth_of, reference_from_floor
 from .bev import FloorProjector, Grid, compose, surround_alpha
 from .camera import make_views, sample
 from .obstacles import Zones, points_base
+from .scene import references as scene_references
 
 
 class LazyViews(dict):
@@ -66,15 +68,19 @@ class Pipeline:
         device=None,
         align="every_frame",
         align_period=1.0,
+        scene_points="floor",
     ):
         """masks: robot masks for depth (white = keep); bev_masks: for the surround view (default: masks).
-        ignore: m around the outline where nothing counts as an obstacle (the robot's own frame, feet)."""
+        ignore: m around the outline where nothing counts as an obstacle (the robot's own frame, feet).
+        scene_points: which of the scene camera's points scale a view, "floor" (those on the floor plane) or
+        "all" (scene.py)."""
         self.cams, self.net, self.masks = cams, depth_net, masks or {}
         self.views = [
             v for c in cams.values() for v in make_views(c, yaws, hfov, view_size)
         ]
         self.aligner = Aligner(self.views, floor_z=floor_z, sweeps=sweeps)
         self.ref_cam, self.floor_z, self.nominal = reference_camera, floor_z, nominal
+        self.scene_points = scene_points
         self.outline, self.boxes = np.asarray(outline, float), list(boxes)
         self.zones = Zones(
             self.outline,
@@ -91,6 +97,7 @@ class Pipeline:
         # within 3 m. Aligning back to back would compete for the GIL with every frame's own Python work.
         self.align_mode, self.align_period, self._align_t = align, align_period, -np.inf
         self._params, self._params_info, self._align_job = {}, {}, None
+        self._scene_ab = {}  # each view's latest map from the scene camera's points (background mode's fallback)
         self._align_pool = None
         self.floor = FloorProjector(
             cams,
@@ -161,8 +168,9 @@ class Pipeline:
 
     def depth(self, images, reference=None, uploaded=None):
         """images {camera: BGR fisheye} -> ({view: metric depth}, {view: keep}, {view: BGR view}, info).
-        reference {view name: metric depth map}; None = the reference camera's central view fitted to the
-        floor (a stand-in until a metric sensor is wired in)."""
+        reference: (N, 3) metric points in base_link (the scene camera's depth: every view they scale is a
+        reference), or {view name: metric depth map}; None, or points that scale no view = the reference
+        camera's central view fitted to the floor."""
         import time
 
         t0 = time.perf_counter()
@@ -226,7 +234,9 @@ class Pipeline:
                 _, params, links = self._align_job.result()
                 self._params, self._params_info, self._align_job = params, links, None
         depth = {n: np.asarray(z, float) for n, z in reference.items()}
-        for n, ab in self._params.items():
+        # a view the scene camera scaled on an earlier frame but not this one keeps that map until the
+        # alignment links it
+        for n, ab in {**self._scene_ab, **self._params}.items():
             if n in depth or n not in rel:
                 continue
             z = depth_of(ab, rel[n])
@@ -240,6 +250,17 @@ class Pipeline:
         import time
 
         info = {}
+        if isinstance(reference, np.ndarray):
+            refs, scene_info = scene_references(
+                self.views,
+                rel,
+                keep,
+                reference,
+                floor_z=self.floor_z if self.scene_points == "floor" else None,
+            )
+            info["scene"] = scene_info
+            self._scene_ab.update({n: v[2] for n, v in scene_info.items()})
+            reference = refs or None  # no view sees the points: the floor fit below
         if reference is None:
             rv = self.reference_view()
             got = reference_from_floor(rv, rel[rv.name], keep[rv.name], self.floor_z)

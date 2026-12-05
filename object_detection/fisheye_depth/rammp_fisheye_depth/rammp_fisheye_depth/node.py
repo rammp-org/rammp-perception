@@ -21,9 +21,21 @@ result; or "every_frame").
 pipelined (zones, drawing and publishing of one frame run in a second thread while the next frame's depth
 runs: a higher rate for the same delay). Every 20 frames it logs the rate, ms per stage, and the delay from
 capture to published (since_capture).
-The reference is the floor fit of reference_camera's central view until the scene camera's depth is wired in.
+
+Metric scale: the scene camera's stereo depth (scene_depth_topic, its camera_info, and its mount from TF:
+base_frame <- the depth image's frame_id). Its points, taken within scene_max_skew s of the fisheyes and
+moved by the chair's motion between the two stamps (odom_frame on TF), give the floor's height and scale
+every view whose floor they reach (scene_points "floor"; "all" uses every point, scene.py); the other views
+are linked to those, or scaled by their own floor. The OAK stamps its depth ~0.1 s before it arrives, so
+the depth matching the newest fisheye set has not arrived yet; the newest one before it is used.
+floor_auto (default): the floor's height in base_frame measured by the scene camera at start-up (the median
+over floor_frames depth frames, searched within 0.3 m of floor_z); floor_z (m) itself if it sees no floor
+within floor_wait s, or with floor_auto false. Without scene
+depth (scene_depth_topic "", or none arriving) the reference is the floor fit of reference_camera's central
+view, as before.
 """
 
+import collections
 import os
 import threading
 import time
@@ -53,9 +65,29 @@ CAMERAS = [
 ]
 
 
+def quat_matrix(x, y, z, w):
+    """Unit quaternion (x, y, z, w) -> 3x3 rotation matrix."""
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ]
+    )
+
+
+def where(e):
+    """The innermost file:line of an exception, for a one-line log."""
+    import traceback
+
+    f = traceback.extract_tb(e.__traceback__)[-1]
+    return f"{os.path.basename(f.filename)}:{f.lineno} ({f.name})"
+
+
 def main():  # noqa: C901 - one node, laid out in order
     import cv2
     import rclpy
+    import rclpy.time
     from nav_msgs.msg import Odometry
     from rclpy.qos import qos_profile_sensor_data
     from sensor_msgs.msg import CompressedImage, PointCloud2
@@ -71,6 +103,7 @@ def main():  # noqa: C901 - one node, laid out in order
     from .obstacles import SelfMap
     from .offline import depth_colour
     from .pipeline import Pipeline
+    from .scene import SceneDepth, floor_height
     from .zipdepth import TrtZipDepth, ZipDepth
 
     rclpy.init()
@@ -104,6 +137,16 @@ def main():  # noqa: C901 - one node, laid out in order
             "res": 0.01,
             "max_skew": 0.1,
             "base_frame": "base_link",
+            "scene_depth_topic": "/scene_camera/depth/image_rect_raw",
+            "scene_info_topic": "/scene_camera/depth/camera_info",
+            "scene_max_skew": 0.25,
+            "scene_stride": 2,
+            "scene_points": "floor",
+            "odom_frame": "odom",
+            "floor_auto": True,
+            "floor_z": 0.0,
+            "floor_frames": 10,
+            "floor_wait": 10.0,
         }.items()
     }
     log = node.get_logger()
@@ -173,6 +216,104 @@ def main():  # noqa: C901 - one node, laid out in order
             moving["until"] = time.monotonic() + 0.5
 
     node.create_subscription(Odometry, p["odom_topic"], on_odom, 20)
+
+    # the scene camera's depth: raw like the fisheyes (a 640x400 uint16 image at 15 Hz), only the stamp read
+    # on arrival; its camera_info once; its mount from TF once (static)
+    scene = {"info": None, "cam": None, "depth": collections.deque(maxlen=10)}
+    floor = {"values": [], "since": None, "z": None}
+    if p["scene_depth_topic"]:
+        from sensor_msgs.msg import CameraInfo, Image
+        from tf2_ros import Buffer, TransformListener
+
+        tf_buffer = Buffer()
+        tf_listener = TransformListener(tf_buffer, node)  # noqa: F841 - fills tf_buffer while alive
+
+        def on_scene_depth(buf):
+            sec, nsec = cdr.stamp(buf)
+            with lock:
+                scene["depth"].append((sec + nsec * 1e-9, buf))
+
+        def on_scene_info(msg):
+            if scene["info"] is None:
+                scene["info"] = msg
+
+        node.create_subscription(
+            Image,
+            p["scene_depth_topic"],
+            on_scene_depth,
+            qos_profile_sensor_data,
+            raw=True,
+        )
+        node.create_subscription(
+            CameraInfo, p["scene_info_topic"], on_scene_info, qos_profile_sensor_data
+        )
+
+    def scene_points(t):
+        """The scene camera's depth nearest time t (within scene_max_skew) as (N, 3) points in base_frame,
+        or None (no depth yet, too old, no camera_info or no mount on TF yet)."""
+        if not p["scene_depth_topic"] or scene["info"] is None:
+            return None
+        with lock:
+            cand = list(scene["depth"])
+        if not cand:
+            return None
+        ts, buf = min(cand, key=lambda d: abs(d[0] - t))
+        if abs(ts - t) > p["scene_max_skew"]:
+            return None
+        # the chair's motion between the depth's stamp and the fisheyes' (base_frame at t <- at ts, through
+        # odom_frame); without it, the depth as it is (fine while still)
+        motion = None
+        try:
+            tr = tf_buffer.lookup_transform_full(
+                p["base_frame"],
+                rclpy.time.Time(seconds=t),
+                p["base_frame"],
+                rclpy.time.Time(seconds=ts),
+                p["odom_frame"],
+            ).transform
+            motion = np.eye(4)
+            motion[:3, :3] = quat_matrix(
+                tr.rotation.x, tr.rotation.y, tr.rotation.z, tr.rotation.w
+            )
+            motion[:3, 3] = [tr.translation.x, tr.translation.y, tr.translation.z]
+        except Exception:
+            pass
+        _, _, frame, h, w, enc, step, data = cdr.image(buf)
+        if scene["cam"] is None:
+            try:
+                tr = tf_buffer.lookup_transform(
+                    p["base_frame"], frame, rclpy.time.Time()
+                ).transform
+            except Exception as e:  # TF not there yet: try again next frame
+                if time.monotonic() - state["last_warn"] > 5:
+                    log.warn(
+                        f"scene camera: no TF {p['base_frame']} <- {frame} yet ({e})"
+                    )
+                    state["last_warn"] = time.monotonic()
+                return None
+            q, x = tr.rotation, tr.translation
+            T = np.eye(4)
+            T[:3, :3] = quat_matrix(q.x, q.y, q.z, q.w)
+            T[:3, 3] = [x.x, x.y, x.z]
+            info = scene["info"]
+            scene["cam"] = SceneDepth(
+                np.array(info.k).reshape(3, 3), w, h, T, stride=p["scene_stride"]
+            )
+            log.info(
+                f"scene camera depth: {w}x{h} {enc} in {frame}, mount in {p['base_frame']} "
+                f"xyz {np.round(T[:3, 3], 3).tolist()}"
+            )
+        if enc == "16UC1":
+            d, scale = np.frombuffer(data, np.uint16).reshape(h, step // 2)[:, :w], 1e-3
+        elif enc == "32FC1":
+            d, scale = np.frombuffer(data, np.float32).reshape(h, step // 4)[:, :w], 1.0
+        else:
+            raise ValueError(f"scene depth encoding {enc}: expected 16UC1 or 32FC1")
+        pts = scene["cam"].points(d, scale)
+        if motion is not None:
+            pts = pts @ motion[:3, :3].T + motion[:3, 3]
+        return pts
+
     pub_view = node.create_publisher(
         CompressedImage, "/fisheye_depth/surround/compressed", 2
     )
@@ -287,6 +428,29 @@ def main():  # noqa: C901 - one node, laid out in order
             )
         )
         t_dec = time.monotonic() - t_dec0
+        t_scene0 = time.monotonic()
+        pts = scene_points(max(stamps))
+        t_scene = time.monotonic() - t_scene0
+        if state["pipe"] is None and p["floor_auto"] and floor["z"] is None:
+            # the floor's height from the scene camera before anything rests on it
+            floor["since"] = floor["since"] or time.monotonic()
+            fz = None if pts is None else floor_height(pts, p["floor_z"])
+            if fz is not None:
+                floor["values"].append(fz)
+            if len(floor["values"]) >= p["floor_frames"]:
+                floor["z"] = float(np.median(floor["values"]))
+                log.info(
+                    f"floor at z = {floor['z']:+.3f} m in {p['base_frame']}, measured by the scene camera "
+                    f"(spread {np.ptp(floor['values']) * 100:.1f} cm over {len(floor['values'])} frames)"
+                )
+            elif time.monotonic() - floor["since"] > p["floor_wait"]:
+                floor["z"] = float(p["floor_z"])
+                log.warn(
+                    f"the scene camera saw no floor in {p['floor_wait']:.0f} s ({len(floor['values'])} "
+                    f"frames): floor_z {floor['z']:+.3f} m"
+                )
+            else:
+                return
         if state["pipe"] is None:
             h, w = images[CAMERAS[0]].shape[:2]
             cams = load_calibration(p["calibration"], size=(w, h))
@@ -302,6 +466,7 @@ def main():  # noqa: C901 - one node, laid out in order
                     for c, m in bev_masks_raw.items()
                 }
             )
+            floor_z = floor["z"] if p["floor_auto"] else float(p["floor_z"])
             state["pipe"] = Pipeline(
                 cams,
                 net,
@@ -319,11 +484,15 @@ def main():  # noqa: C901 - one node, laid out in order
                 align_period=p["align_period"],
                 yaws=VIEWS[p["views"]][0],
                 hfov=VIEWS[p["views"]][1],
+                floor_z=floor_z,
+                scene_points=p["scene_points"],
             )
-            log.info(f"pipeline for {w}x{h} images, {len(state['pipe'].views)} views")
+            log.info(
+                f"pipeline for {w}x{h} images, {len(state['pipe'].views)} views, floor z {floor_z:+.3f} m"
+            )
         pipe = state["pipe"]
-        meas = pipe.measure(images)
-        meas["info"].setdefault("timing", {})["decode"] = t_dec
+        meas = pipe.measure(images, pts)
+        meas["info"].setdefault("timing", {}).update(decode=t_dec, scene=t_scene)
         job = (pipe, meas, got, t0, time.monotonic() < moving["until"])
         if p["pipelined"]:
             handoff.put(job)  # waits while the previous frame is still being finished
@@ -382,6 +551,31 @@ def main():  # noqa: C901 - one node, laid out in order
                 f"{len(meas['depth'])}/{len(pipe.views)}, nearest {res['clearance'].min():.2f} m"
                 + (f", self-map {self_map.frames} moving frames" if learn_self else "")
             )
+            sc = meas["info"].get("scene")
+            log.info(
+                "scale: "
+                + (
+                    "scene camera -> "
+                    + ", ".join(
+                        f"{n} ({k} pts, {100 * fr:.0f}% agree)"
+                        for n, (k, fr, _) in sc.items()
+                    )
+                    if sc
+                    else "floor fit of "
+                    + p["reference_camera"]
+                    + (
+                        " (scene camera depth: none in time or no view sees it)"
+                        if p["scene_depth_topic"]
+                        else ""
+                    )
+                )
+                + "; links "
+                + ", ".join(
+                    f"{n}: {src}"
+                    for n, (_, src) in meas["info"].get("links", {}).items()
+                    if src != "reference"
+                )
+            )
             log.info(
                 "stages (ms, last 20): "
                 + ", ".join(
@@ -400,7 +594,7 @@ def main():  # noqa: C901 - one node, laid out in order
             except Exception as e:  # keep the node up; the next frame may work
                 if stop.is_set() or not rclpy.ok():
                     break  # shutting down: the publishers' context is gone
-                log.error(f"frame failed: {type(e).__name__}: {e}")
+                log.error(f"frame failed: {type(e).__name__}: {e} at {where(e)}")
             stop.wait(max(0.0, period - (time.monotonic() - t)))
 
     import queue
@@ -418,7 +612,7 @@ def main():  # noqa: C901 - one node, laid out in order
             except Exception as e:
                 if stop.is_set() or not rclpy.ok():
                     break
-                log.error(f"frame failed: {type(e).__name__}: {e}")
+                log.error(f"frame failed: {type(e).__name__}: {e} at {where(e)}")
 
     th = threading.Thread(target=worker, daemon=True)
     th.start()
