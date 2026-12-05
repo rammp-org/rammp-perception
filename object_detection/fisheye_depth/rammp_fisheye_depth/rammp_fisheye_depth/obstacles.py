@@ -81,7 +81,9 @@ class Zones:
     """Clearance per direction around the outline (sectors about its centre), smoothed over time.
 
     obstacle points: floor_z + min_height < z < max_height, outside the outline (+ ignore margin). A sector's
-    clearance is a low percentile of its points' distances (robust to stray depth), capped at max_range."""
+    clearance is a low percentile of its points' distances (robust to stray depth), capped at max_range.
+    A sector is seen when depth of any height (the floor included) reaches it: `seen`. No obstacle in a seen
+    sector is clear (max_range); a sector nothing sees is unknown, NaN in published(), never clear."""
 
     def __init__(
         self,
@@ -112,6 +114,7 @@ class Zones:
             smooth,
         )
         self.clearance = np.full(sectors, max_range)
+        self.seen = np.zeros(sectors, bool)
         self.max_points = 20000
         self.distance = OutlineDistance(self.outline, max_range + 0.1)
         self.points = np.zeros((0, 3))
@@ -125,9 +128,10 @@ class Zones:
         p = np.asarray(points, float)
         return p[(p[:, 2] > self.zmin) & (p[:, 2] < self.zmax)]
 
-    def update(self, points, self_map=None):
+    def update(self, points, self_map=None, seen_points=None):
         """points (N, 3) in base_link -> clearance (sectors,), m; also kept as self.clearance. Points on
-        self_map's robot cells are left out."""
+        self_map's robot cells are left out. seen_points: depth of any height (the floor included); the
+        sectors it reaches are `seen` (None: every sector with obstacle points)."""
         p = self.obstacle_points(points)
         if (
             len(p) > self.max_points
@@ -152,6 +156,16 @@ class Zones:
         if ok.any():
             rank = start + np.floor(self.pct / 100.0 * (cnt - 1)).astype(int)
             now[ok] = ds[rank[ok]]
+        if seen_points is not None:
+            sp = np.asarray(seen_points, float).reshape(-1, 3)
+            ds = self.distance(sp[:, :2]) if len(sp) else np.zeros(0)
+            m = (ds > self.ignore) & (ds < self.max_range)
+            self.seen = (
+                np.bincount(self.sector_of(sp[m, :2]), minlength=self.n)
+                >= self.min_points
+            )
+        else:
+            self.seen = ok
         # approach immediately, recede smoothly: a new obstacle must show at once
         self.clearance = np.where(
             now < self.clearance,
@@ -159,6 +173,15 @@ class Zones:
             self.smooth * self.clearance + (1 - self.smooth) * now,
         )
         return self.clearance
+
+    def published(self):
+        """The clearance per sector as published: NaN where nothing is seen (unknown is not clear)."""
+        return np.where(self.seen, self.clearance, np.nan)
+
+    def nearest(self):
+        """The nearest clearance over the seen sectors; NaN when none is seen."""
+        c = self.clearance[self.seen]
+        return float(c.min()) if len(c) else float("nan")
 
     def angles(self):
         """Sector centre angles (rad) about the outline centre."""

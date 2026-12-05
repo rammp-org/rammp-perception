@@ -214,8 +214,11 @@ class Pipeline:
             self._align_pool = ThreadPoolExecutor(1)
         job = self._align_job
         if job is not None and job.done():
-            _, params, links = job.result()
-            self._params, self._params_info, self._align_job = params, links, None
+            self._align_job = None  # cleared first: a failed alignment must not fail every later frame
+            _, params, links = (
+                job.result()
+            )  # raises its error once, for this frame's log
+            self._params, self._params_info = params, links
         import time
 
         now = time.monotonic()
@@ -231,8 +234,9 @@ class Pipeline:
             )
             self._align_job = self._align_pool.submit(self.aligner.align, *snap)
             if not self._params:  # nothing to reuse yet: wait for the first one
-                _, params, links = self._align_job.result()
-                self._params, self._params_info, self._align_job = params, links, None
+                job, self._align_job = self._align_job, None
+                _, params, links = job.result()
+                self._params, self._params_info = params, links
         depth = {n: np.asarray(z, float) for n, z in reference.items()}
         # a view the scene camera scaled on an earlier frame but not this one keeps that map until the
         # alignment links it
@@ -324,6 +328,7 @@ class Pipeline:
                 "floor": floor,
                 "wsum": wsum,
                 "points": np.concatenate(pts) if pts else np.zeros((0, 3)),
+                "seen_points": self._seen_points(depth, keep),
             }
         floor_job = self._pool.submit(self.floor.render, images)
         depth, keep, vimg, info = self.depth(images, reference)
@@ -346,14 +351,26 @@ class Pipeline:
             "floor": floor,
             "wsum": wsum,
             "points": np.concatenate(pts) if pts else np.zeros((0, 3)),
+            "seen_points": self._seen_points(depth, keep),
         }
+
+    def _seen_points(self, depth, keep, step=8):
+        """A sparse sample of every aligned view's depth, the floor included: which sectors are seen."""
+        pts = [
+            points_base(v, depth[v.name], keep[v.name], step=step)
+            for v in self.views
+            if v.name in depth
+        ]
+        return np.concatenate(pts) if pts else np.zeros((0, 3))
 
     def finish(self, measured, self_map=None):
         """Clearance and the surround view from a measured frame; self_map leaves the robot's own parts out."""
         import time
 
         t0 = time.perf_counter()
-        clearance = self.zones.update(measured["points"], self_map)
+        clearance = self.zones.update(
+            measured["points"], self_map, measured.get("seen_points")
+        )
         t1 = time.perf_counter()
         view = compose(
             measured["floor"],

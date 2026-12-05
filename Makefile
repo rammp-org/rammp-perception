@@ -32,7 +32,6 @@ test:
 	cd object_detection/boxer/rammp_boxer && uv run --with numpy --with pytest python -m pytest test -q
 	cd object_detection/odom3d/rammp_odom3d && uv run --with numpy --with scipy --with pytest python -m pytest test -q
 	cd object_detection/fisheye_depth/rammp_fisheye_depth && uv run --with numpy --with pyyaml --with opencv-python-headless --with pytest python -m pytest test -q
-	cd object_detection/fisheye_depth/rammp_fisheye_depth && uv run --with numpy --with pyyaml --with opencv-python-headless --with pytest python -m pytest test -q
 
 smoke:
 	for i in $(SMOKE_IMAGES); do ./scripts/smoke.sh $(REGISTRY)/$$i:$(TAG) || exit 1; done

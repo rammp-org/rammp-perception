@@ -122,6 +122,36 @@ def test_zones_clearance():
     assert c[behind] == pytest.approx(2.0)
 
 
+def test_unseen_directions_are_unknown_not_clear():
+    """Clear is a seen floor with nothing on it; a direction no depth reaches is NaN, and with no depth at all
+    the nearest clearance is NaN, never the 2 m that means "nothing near"."""
+    poly = footprint.rectangle(-0.4, -0.35, 0.8, 0.35)
+    z = obstacles.Zones(poly, sectors=36, max_range=2.0, smooth=0.0)
+    z.update(
+        np.zeros((0, 3)), seen_points=np.zeros((0, 3))
+    )  # blind: no reference, no depth
+    assert np.isnan(z.published()).all() and np.isnan(z.nearest())
+    floor_ahead = np.stack(
+        [np.full(200, 1.5), np.linspace(-0.3, 0.3, 200), np.full(200, -0.05)], 1
+    )
+    wall = np.stack(
+        [np.full(200, 1.3), np.linspace(-0.2, 0.2, 200), np.full(200, 0.5)], 1
+    )
+    z.update(
+        np.zeros((0, 3)), seen_points=floor_ahead
+    )  # the floor ahead seen, nothing on it
+    ahead = z.sector_of(np.array([[1.5, 0.0]]))[0]
+    behind = z.sector_of(np.array([[-1.5, 0.0]]))[0]
+    assert z.published()[ahead] == pytest.approx(2.0) and np.isnan(
+        z.published()[behind]
+    )
+    assert z.nearest() == pytest.approx(2.0)
+    z.update(
+        wall, seen_points=np.vstack([floor_ahead, wall])
+    )  # then a wall 0.5 m ahead
+    assert abs(z.nearest() - 0.5) < 0.02
+
+
 def test_outline_is_the_hull():
     boxes = [
         ("seat", (0.0, -0.3), (0.6, 0.3), 0.5),

@@ -39,8 +39,9 @@ params:
   publish_views: true
   views_every: 5
   scene_depth_topic: /scene_camera/depth/image_rect_raw
-  scene_info_topic: /scene_camera/depth/camera_info
+  scene_info_topic: /scene_camera/color/camera_info
   floor_auto: true
+  floor_z: -0.075   # gen_1_5's floor in base_link, measured; used only if the scene camera sees no floor
   base_frame: base_link
   odom_frame: odom
 publishes:
@@ -82,7 +83,7 @@ subscribes:
   - /fisheye_rear_left/image_raw/compressed
   - /fisheye_rear_right/image_raw/compressed
   - /scene_camera/depth/image_rect_raw
-  - /scene_camera/depth/camera_info
+  - /scene_camera/color/camera_info
   - /base/odom
   - /tf
   - /tf_static

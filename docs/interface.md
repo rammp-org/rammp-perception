@@ -319,7 +319,7 @@ distance to the outline. About 5 Hz on the Orin with the stack running.
 | -------------------------------------------------------------- | -------------------------------- | --------- | ------------------------------------------------------------ |
 | `/fisheye_*/image_raw/compressed` (six)                        | `sensor_msgs/CompressedImage`    | in        | the fisheyes                                                 |
 | `/scene_camera/depth/image_rect_raw`                           | `sensor_msgs/Image`              | in        | 16UC1 mm, registered to colour: the metric reference         |
-| `/scene_camera/depth/camera_info`                              | `sensor_msgs/CameraInfo`         | in        |                                                              |
+| `/scene_camera/color/camera_info`                              | `sensor_msgs/CameraInfo`         | in        |                                                              |
 | `/base/odom`                                                   | `nav_msgs/Odometry`              | in        | learning the robot's own parts while moving                  |
 | `/fisheye_depth/<camera>/depth/image`                          | `sensor_msgs/Image`              | out       | metric depth, 16UC1 mm (0 = unknown), 416 × 256, each frame  |
 | `/fisheye_depth/<camera>/depth/camera_info`                    | `sensor_msgs/CameraInfo`         | out       | its pinhole intrinsics, frame `<camera>_depth_view`          |

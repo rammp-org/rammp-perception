@@ -12,7 +12,7 @@ Publishes, all in base_link:
                                           unknown), every frame (publish_depth), in frame <camera>_depth_view
   /fisheye_depth/<camera>/depth/camera_info  its pinhole intrinsics (no distortion); <camera>_depth_view (an
                                           upright view at the fisheye's centre) is on /tf_static
-  /fisheye_depth/nearest                  std_msgs/Float32: the nearest clearance, m
+  /fisheye_depth/nearest                  std_msgs/Float32: the nearest clearance, m (NaN: nothing seen)
   /fisheye_depth/clearance                std_msgs/Float32MultiArray: clearance per sector (sectors about the
                                           outline centre, from -pi, counter-clockwise)
 
@@ -145,7 +145,7 @@ def main():  # noqa: C901 - one node, laid out in order
             "max_skew": 0.1,
             "base_frame": "base_link",
             "scene_depth_topic": "/scene_camera/depth/image_rect_raw",
-            "scene_info_topic": "/scene_camera/depth/camera_info",
+            "scene_info_topic": "/scene_camera/color/camera_info",
             "scene_max_skew": 0.25,
             "scene_stride": 2,
             "scene_points": "floor",
@@ -413,7 +413,14 @@ def main():  # noqa: C901 - one node, laid out in order
         for c in CAMERAS
     }
 
-    state = {"pipe": None, "n": 0, "t": [], "last_warn": 0.0}
+    state = {
+        "pipe": None,
+        "n": 0,
+        "t": collections.deque(maxlen=21),  # the last finish times: the rate
+        "last_warn": 0.0,
+        "last_error": ("", 0.0),
+        "done": None,  # the newest image stamp of the last set processed
+    }
 
     def zone_markers(header, pipe):
         edge, _, c, _, _ = zone_edge(pipe.outline, pipe.zones, p["nominal"])
@@ -428,11 +435,12 @@ def main():  # noqa: C901 - one node, laid out in order
 
         for k in list(range(len(edge))) + [0]:
             m.points.append(Point(x=float(edge[k, 0]), y=float(edge[k, 1]), z=z))
-            b, g, r = (
-                zone_colour(pipe.zones.clearance[k])
-                if pipe.zones.clearance[k] < p["nominal"]
-                else (200, 200, 200)
-            )
+            if not pipe.zones.seen[k]:
+                b, g, r = (70, 70, 70)  # unknown: no depth reaches this direction
+            elif pipe.zones.clearance[k] < p["nominal"]:
+                b, g, r = zone_colour(pipe.zones.clearance[k])
+            else:
+                b, g, r = (200, 200, 200)
             m.colors.append(ColorRGBA(r=r / 255, g=g / 255, b=b / 255, a=1.0))
         o = Marker(
             header=header, ns="outline", id=1, type=Marker.LINE_STRIP, action=Marker.ADD
@@ -489,6 +497,17 @@ def main():  # noqa: C901 - one node, laid out in order
         stamps = [v[0] for v in got.values()]
         if max(stamps) - min(stamps) > p["max_skew"]:
             return  # a camera is behind; the next tick has a matching set
+        if state["done"] is not None and max(stamps) <= state["done"]:
+            # nothing new since the last set: publish nothing rather than the same clearance again
+            if time.monotonic() - state["last_warn"] > 5:
+                age = time.time() - max(stamps)
+                if age > 1.0:
+                    log.warn(
+                        f"no new fisheye images for {age:.1f} s: publishing nothing"
+                    )
+                    state["last_warn"] = time.monotonic()
+            return
+        state["done"] = max(stamps)
         t0 = time.monotonic()
         t_dec0 = time.monotonic()
         # one thread per camera: cv2.imdecode releases the GIL, so six decodes take about one's time
@@ -574,7 +593,13 @@ def main():  # noqa: C901 - one node, laid out in order
         meas["info"].setdefault("timing", {}).update(decode=t_dec, scene=t_scene)
         job = (pipe, meas, got, t0, time.monotonic() < moving["until"])
         if p["pipelined"]:
-            handoff.put(job)  # waits while the previous frame is still being finished
+            # waits while the previous frame is still being finished, but never past a stop
+            while not stop.is_set():
+                try:
+                    handoff.put(job, timeout=0.5)
+                    break
+                except queue.Full:
+                    continue
         else:
             finish(*job)
 
@@ -600,8 +625,11 @@ def main():  # noqa: C901 - one node, laid out in order
         pub_pts.publish(cloud_xyz(header, pipe.zones.points))
         t_b = time.monotonic()
         tm["pub_zone+cloud"] = t_b - t_a
-        pub_near.publish(Float32(data=float(res["clearance"].min())))
-        pub_clear.publish(Float32MultiArray(data=[float(x) for x in res["clearance"]]))
+        # unknown (no depth reaches a sector) is NaN, never clear
+        pub_near.publish(Float32(data=pipe.zones.nearest()))
+        pub_clear.publish(
+            Float32MultiArray(data=[float(x) for x in pipe.zones.published()])
+        )
         if p["publish_depth"]:
             if not static_tf["sent"]:
                 send_view_frames(pipe)
@@ -630,15 +658,19 @@ def main():  # noqa: C901 - one node, laid out in order
         state["t"].append(now)  # finish times: the frame rate
         stages = state.setdefault("stages", {})
         for k, v in meas["info"].get("timing", {}).items():
-            stages.setdefault(k, []).append(v)
-        stages.setdefault("frame", []).append(now - t0)  # decode to published
-        stages.setdefault("since_capture", []).append(time.time() - (sec + nsec * 1e-9))
+            stages.setdefault(k, collections.deque(maxlen=20)).append(v)
+        stages.setdefault("frame", collections.deque(maxlen=20)).append(
+            now - t0
+        )  # decode to published
+        stages.setdefault("since_capture", collections.deque(maxlen=20)).append(
+            time.time() - (sec + nsec * 1e-9)
+        )
         state["n"] += 1
         if state["n"] % 20 == 0:
-            t = np.diff(state["t"][-21:]).mean() if len(state["t"]) > 20 else now - t0
+            t = np.diff(state["t"]).mean() if len(state["t"]) > 20 else now - t0
             log.info(
                 f"{state['n']} frames: {1 / t:.1f} Hz, aligned "
-                f"{len(meas['depth'])}/{len(pipe.views)}, nearest {res['clearance'].min():.2f} m"
+                f"{len(meas['depth'])}/{len(pipe.views)}, nearest {pipe.zones.nearest():.2f} m, {int(pipe.zones.seen.sum())}/{pipe.zones.n} sectors seen"
                 + (f", self-map {self_map.frames} moving frames" if learn_self else "")
             )
             sc = meas["info"].get("scene")
@@ -668,12 +700,19 @@ def main():  # noqa: C901 - one node, laid out in order
             )
             log.info(
                 "stages (ms, last 20): "
-                + ", ".join(
-                    f"{k} {1000 * np.mean(v[-20:]):.0f}" for k, v in stages.items()
-                )
+                + ", ".join(f"{k} {1000 * np.mean(v):.0f}" for k, v in stages.items())
             )
 
     stop = threading.Event()
+
+    def frame_failed(e):
+        """A failed frame's error, logged when it changes or every 10 s: a lasting fault is not a log line
+        a frame."""
+        msg = f"frame failed: {type(e).__name__}: {e} at {where(e)}"
+        last, t = state["last_error"]
+        if msg != last or time.monotonic() - t > 10.0:
+            log.error(msg)
+            state["last_error"] = (msg, time.monotonic())
 
     def worker():
         period = 1.0 / max(p["rate"], 0.1)
@@ -684,7 +723,7 @@ def main():  # noqa: C901 - one node, laid out in order
             except Exception as e:  # keep the node up; the next frame may work
                 if stop.is_set() or not rclpy.ok():
                     break  # shutting down: the publishers' context is gone
-                log.error(f"frame failed: {type(e).__name__}: {e} at {where(e)}")
+                frame_failed(e)
             stop.wait(max(0.0, period - (time.monotonic() - t)))
 
     import queue
@@ -702,7 +741,7 @@ def main():  # noqa: C901 - one node, laid out in order
             except Exception as e:
                 if stop.is_set() or not rclpy.ok():
                     break
-                log.error(f"frame failed: {type(e).__name__}: {e} at {where(e)}")
+                frame_failed(e)
 
     th = threading.Thread(target=worker, daemon=True)
     th.start()
