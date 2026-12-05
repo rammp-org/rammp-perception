@@ -353,6 +353,84 @@ def test_cup_beside_a_food_container_stays_a_cup():
     )
 
 
+def test_cup_in_front_of_a_food_container_stays_a_cup():
+    """Its image box is inside the bowl's, but it is 8 cm nearer the camera: its own object (review of #32)."""
+    bowl = (np.array([2.0, -0.12, DESK_TOP]), np.array([2.2, 0.08, DESK_TOP + 0.12]))
+    cup = (np.array([1.88, -0.04, DESK_TOP]), np.array([1.92, 0.0, DESK_TOP + 0.06]))
+
+    def dets(objs):
+        out = []
+        if (
+            objs[1] is not None
+        ):  # the bowl's box: the bowl and the cup in front of it, as the detector boxes it
+            b = objs[1][0].copy()
+            if objs[2] is not None:
+                c = objs[2][0]
+                b = np.array(
+                    [min(b[0], c[0]), min(b[1], c[1]), max(b[2], c[2]), max(b[3], c[3])]
+                )
+            out.append(dict(kind="bowl", score=0.5, box=b, mask=objs[1][1]))
+        if objs[2] is not None:
+            out.append(dict(kind="cup", score=0.5, box=objs[2][0], mask=objs[2][1]))
+        return out
+
+    _, shown = run_dets([DESK2, bowl, cup], dets)
+    ids = ids_by_label(shown)
+    assert (
+        len(ids.get("food container", ())) == 1 and len(ids.get("drink cup", ())) == 1
+    )
+
+
+def test_two_cups_close_together_stay_two():
+    a = (np.array([1.9, -0.06, DESK_TOP]), np.array([1.95, -0.01, DESK_TOP + 0.1]))
+    b = (
+        np.array([1.9, 0.01, DESK_TOP]),
+        np.array([1.95, 0.06, DESK_TOP + 0.1]),
+    )  # 7 cm apart, centre to centre
+
+    def dets(objs):
+        return [
+            dict(kind="cup", score=0.5, box=o[0], mask=o[1])
+            for o in objs[1:]
+            if o is not None
+        ]
+
+    _, shown = run_dets([DESK2, a, b], dets)
+    assert len(ids_by_label(shown).get("drink cup", ())) == 2
+
+
+def test_one_false_microwave_detection_keeps_a_confirmed_table():
+    """A microwave box once on the dining table must not delete it: only a confirmed microwave's counter does."""
+    top = (np.array([1.8, -0.5, 0.70]), np.array([2.6, 0.5, 0.74]))
+    ghost = (
+        np.array([2.0, -0.2, 0.74]),
+        np.array([2.3, 0.2, 0.95]),
+    )  # never rendered: a box only
+
+    tr = Odom3DTracker(K, W, H)
+    before = None
+    for k, t, yaw in sweep():
+        T = T_odom_cam(yaw)
+        D, objs = render_scene(T, [top])
+        if k % 3 == 0 and objs[0] is not None:
+            dets = [
+                dict(kind="dining table", score=0.7, box=objs[0][0], mask=objs[0][1])
+            ]
+            if k == 90:  # one microwave detection, on the table
+                before = [x.id for x in tr.tracks if x.group == "table" and x.confirmed]
+                Dg, og = render_scene(T, [top, ghost])
+                if og[1] is not None:
+                    dets.append(
+                        dict(kind="microwave", score=0.9, box=og[1][0], mask=og[1][1])
+                    )
+                    D = Dg
+            tr.update(t, T, D, dets)
+    tables = [x for x in tr.tracks if x.group == "table" and x.confirmed]
+    assert (
+        len(before) == 1 and [x.id for x in tables] == before
+    )  # the same table, never deleted and reborn
+
+
 def test_cut_box_near_a_known_microwave_starts_no_second_one():
     # close up, a box cut by the image side lifts to a biased centre that can miss the track's gate
     # (bag 2026-12-05_113842: 0.67 m off, a second microwave). It is that microwave seen in part.

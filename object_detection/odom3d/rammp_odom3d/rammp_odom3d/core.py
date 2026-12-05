@@ -103,7 +103,8 @@ DEFAULTS = dict(
     # larger box is kept, a food container if either says so (bag cheese-stab-20261205-175030: the bowl's rim, boxed
     # again and called a cup too, became the container track at 8 cm, and the whole bowl a new container every few s)
     small_contain=0.6,
-    small_merge_m=0.10,  # small tracks closer than this (or half their size) in the floor plane are one object
+    small_contain_dz_m=0.05,  # ... and only at the same depth: a cup in front of the bowl is a cup
+    small_merge_m=0.10,  # a small track this close to a food container (or half its size) in the floor plane is part of it
     # tables: "both" (the counter under a confirmed microwave, from depth, and the detector's other tables, grounded),
     # "under_microwave" (the counter only) or "detector" (the detector's tables only, ungrounded)
     table_source="both",
@@ -472,10 +473,13 @@ class Odom3DTracker:
                 for k in kept
             ):
                 kept.append(d)
-        kept = self._small_containment(kept)
-        meas = [
-            m for m in (self._measure(d, depth_mm, T_oc) for d in kept) if m is not None
-        ]
+        meas = self._small_containment(
+            [
+                m
+                for m in (self._measure(d, depth_mm, T_oc) for d in kept)
+                if m is not None
+            ]
+        )
         # a detector table on the counter under a microwave is that counter (its surface track), never a second table
         meas = [
             m
@@ -657,7 +661,9 @@ class Odom3DTracker:
                     )
             g = tr.ground
             if g is not None:
-                if self._on_counter(np.r_[g["lo"], g["z"]], np.r_[g["hi"], g["z"]]):
+                if self._on_counter(
+                    np.r_[g["lo"], g["z"]], np.r_[g["hi"], g["z"]], tr.confirmed
+                ):
                     drop.add(tr.id)
                     continue
                 lo_xy, hi_xy = (
@@ -666,7 +672,7 @@ class Odom3DTracker:
                 )
                 top = g["z"]
             else:  # no surface yet: the detection's own top, kept to a table's height
-                if self._on_counter(tr.lo, tr.hi):
+                if self._on_counter(tr.lo, tr.hi, tr.confirmed):
                     drop.add(tr.id)
                     continue
                 lo_xy, hi_xy = tr.lo[:2], tr.hi[:2]
@@ -676,41 +682,44 @@ class Odom3DTracker:
         if drop:
             self.tracks = [tr for tr in self.tracks if tr.id not in drop]
 
-    def _small_containment(self, dets):
-        """Small objects: a box mostly inside a larger one is that object again (a bowl's rim boxed a second time, often
-        as a cup). The larger box is kept, and it is a food container if either box says so."""
+    def _small_containment(self, meas):
+        """Small objects: a box mostly inside a larger one, at the same depth, is that object again (a bowl's rim boxed a
+        second time, often as a cup). The larger is kept, and it is a food container if either says so. A box nearer
+        or farther than the larger one's (a cup in front of the bowl) is its own object, and so is one without depth."""
         small = sorted(
-            (d for d in dets if GROUP[d["kind"]] == "small"),
-            key=lambda d: -_area(d["box"]),
+            (m for m in meas if m["group"] == "small"), key=lambda m: -_area(m["box"])
         )
         kept = []
-        for d in small:
+        for m in small:
             big = next(
                 (
                     k
                     for k in kept
-                    if containment(d["box"], k["box"]) > self.p["small_contain"]
+                    if containment(m["box"], k["box"]) > self.p["small_contain"]
+                    and m["z"] is not None
+                    and k["z"] is not None
+                    and abs(m["z"] - k["z"]) < self.p["small_contain_dz_m"]
                 ),
                 None,
             )
             if big is None:
-                kept.append(dict(d))
-            elif d["kind"] == "bowl" and big["kind"] != "bowl":
-                big["kind"], big["score"] = "bowl", max(big["score"], d["score"])
-        out = [d for d in dets if GROUP[d["kind"]] != "small"]
-        return out + kept
+                kept.append(m)
+            elif m["kind"] == "bowl" and big["kind"] != "bowl":
+                big["kind"], big["score"] = "bowl", max(big["score"], m["score"])
+        return [m for m in meas if m["group"] != "small"] + kept
 
-    def _on_counter(self, lo, hi):
+    def _on_counter(self, lo, hi, confirmed_only=False):
         """Is a table with this extent (odom) the counter under a microwave? It is when it touches a counter (surface)
         table near its height, or a microwave track's footprint near the microwave's bottom (before the counter's
-        surface is found: a microwave is detected and its counter grown over the first second or so)."""
+        surface is found: a microwave is detected and its counter grown over the first second or so). confirmed_only:
+        only confirmed microwaves count, so one false microwave detection never removes a confirmed table."""
         tol = self.p["table_on_counter_m"]
         for tr in self.tracks:
             if tr.lo is None or tr.p_exist <= 0:
                 continue
             if tr.surface is not None:
                 ref = tr.hi[2]
-            elif tr.group == "microwave":
+            elif tr.group == "microwave" and (tr.confirmed or not confirmed_only):
                 ref = tr.lo[2]
             else:
                 continue
@@ -856,10 +865,16 @@ class Odom3DTracker:
                         aabb_gap(A.lo[:2], A.hi[:2], B.lo[:2], B.hi[:2]) == 0.0
                         and (_inside(A.c, B.lo, B.hi) or _inside(B.c, A.lo, A.hi))
                     )
-                else:  # a cup on or in a food container is part of it
+                elif self._has_container(
+                    A, B
+                ):  # a cup on or in a food container is part of it
                     same = aabb_gap(
                         A.lo[:2], A.hi[:2], B.lo[:2], B.hi[:2]
                     ) == 0.0 or np.linalg.norm((A.c - B.c)[:2]) < self._small_r(A, B)
+                else:  # two cups: one object only when nearly coincident
+                    same = np.linalg.norm((A.c - B.c)[:2]) < 0.5 * max(
+                        np.max(A.size[:2]), np.max(B.size[:2]), 0.1
+                    )
                 if same and abs(A.c[2] - B.c[2]) < 0.5 * max(
                     A.size[2], B.size[2], 0.15
                 ):
@@ -886,7 +901,7 @@ class Odom3DTracker:
                 and np.linalg.norm((c.c - t_.c)[:2])
                 < (
                     self._small_r(c, t_)
-                    if c.group == "small"
+                    if c.group == "small" and self._has_container(c, t_)
                     else 0.5 * max(np.max(c.size[:2]), 0.1)
                 )
                 for c in conf
@@ -894,6 +909,15 @@ class Odom3DTracker:
                 drop.add(t_.id)
         if drop:
             self.tracks = [t for t in self.tracks if t.id not in drop]
+
+    @staticmethod
+    def _is_container(tr):
+        if tr.label_shown is not None:
+            return tr.label_shown == "food container"
+        return tr.hist.get("food container", 0.0) >= tr.hist.get("drink cup", 0.0)
+
+    def _has_container(self, A, B):
+        return self._is_container(A) or self._is_container(B)
 
     def _small_r(self, A, B):
         """Floor-plane distance within which two small tracks are one object."""
