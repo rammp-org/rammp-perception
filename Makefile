@@ -5,7 +5,7 @@
 #   HF_TOKEN=hf_... make sam3  sam3 bakes in the gated facebook/sam3 weights; the token is a BuildKit secret
 REGISTRY ?= ghcr.io/rammp-org/rammp-perception
 TAG ?= dev
-IMAGES := yoloe rfdetr sam3 boxer odom3d
+IMAGES := yoloe rfdetr sam3 boxer odom3d fisheye_depth
 # Images whose node has a hardware-free mock mode for `make smoke`.
 SMOKE_IMAGES := yoloe rfdetr
 
@@ -31,6 +31,7 @@ test:
 	cd object_detection/sam3/rammp_sam3 && uv run --with numpy --with pytest python -m pytest test -q
 	cd object_detection/boxer/rammp_boxer && uv run --with numpy --with pytest python -m pytest test -q
 	cd object_detection/odom3d/rammp_odom3d && uv run --with numpy --with scipy --with pytest python -m pytest test -q
+	cd object_detection/fisheye_depth/rammp_fisheye_depth && uv run --with numpy --with pyyaml --with opencv-python-headless --with pytest python -m pytest test -q
 	cd object_detection/fisheye_depth/rammp_fisheye_depth && uv run --with numpy --with pyyaml --with opencv-python-headless --with pytest python -m pytest test -q
 
 smoke:

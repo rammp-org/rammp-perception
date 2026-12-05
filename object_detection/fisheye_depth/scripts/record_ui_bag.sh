@@ -45,8 +45,9 @@ ROBOT=${ROBOT:-$HOME/rammp-deployments/december_2026/config/robots/current}
 set +u # ROS setup scripts read unset variables
 source "${ROS_SETUP:-/opt/ros/${ROS_DISTRO:-humble}/setup.bash}"
 set -u
-export RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}
-export CYCLONEDDS_URI=${CYCLONEDDS_URI:-file://$ROBOT/cyclonedds.xml}
+# The DDS settings are the robot shell's (rammp-base owns them); unset, the topics may be invisible
+[ "${RMW_IMPLEMENTATION:-}" = rmw_cyclonedds_cpp ] && [ -n "${CYCLONEDDS_URI:-}" ] ||
+	echo "WARN RMW_IMPLEMENTATION / CYCLONEDDS_URI not set as on the robot's shell: topics may be invisible" >&2
 ros2 pkg prefix rosbag2_storage_mcap >/dev/null 2>&1 ||
 	{ echo "no rosbag2_storage_mcap: sudo apt install ros-humble-rosbag2-storage-mcap" >&2; exit 1; }
 

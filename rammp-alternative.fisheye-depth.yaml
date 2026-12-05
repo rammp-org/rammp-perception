@@ -1,0 +1,88 @@
+# Metric depth for the six fisheyes, the obstacle clearance around the chair and a surround view, from ZipDepth
+# (relative depth per fisheye) made metric by the scene camera's stereo depth: its floor points scale the views
+# they reach, and the floor's height it measures at start-up scales the others. About 5 Hz on the Orin with the
+# stack running (GPU: ZipDepth, ~33 ms a frame in PyTorch FP16), ~200 ms from capture to published.
+#
+# Needs the robot's config at /config/robot (the manifest mounts config/robots/current there for the nodes that
+# read it), with:
+#   fisheye/calibration.json       the fisheyes' intrinsics and mounts (rammp-suite-software calibration/fisheye)
+#   fisheye/masks/<camera>.png     the robot's own parts in each fisheye (white = keep), for depth
+#   fisheye/bev_masks/<camera>.png the same for the surround view
+#   transforms/world.yaml, curobo/ the chair's boxes (its outline in the surround view and the zones)
+# The fisheye mounts come from calibration.json, not TF, so a static_tf started before a new cameras.yaml was
+# pulled doesn't misplace the depth. Without self_map it learns the robot's own parts while /base/odom (the
+# drive base's, not a manifest node's) shows the chair moving, and saves them to $HOME on exit.
+# Every topic and parameter: object_detection/fisheye_depth/README.md.
+id: fisheye_depth
+implements: fisheye_depth
+tier: experimental
+kind: docker
+container:
+  image: ghcr.io/rammp-org/rammp-perception/fisheye_depth:main   # pin a release tag in a deployment
+  runtime: nvidia
+  network_mode: host
+  ipc: host
+  user: "1000:1000"
+  volumes:
+    - ./config/robots/current:/config/robot:ro
+  environment:
+    ROS_DOMAIN_ID: "0"
+    HOME: /tmp
+params:
+  calibration: /config/robot/fisheye/calibration.json
+  masks: /config/robot/fisheye/masks
+  bev_masks: /config/robot/fisheye/bev_masks
+  robot: /config/robot
+  rate: 5.0
+  views: 1
+  publish_depth: true
+  publish_views: true
+  views_every: 5
+  scene_depth_topic: /scene_camera/depth/image_rect_raw
+  scene_info_topic: /scene_camera/depth/camera_info
+  floor_auto: true
+  base_frame: base_link
+  odom_frame: odom
+publishes:
+  - /fisheye_depth/surround/compressed
+  - /fisheye_depth/zone
+  - /fisheye_depth/obstacles
+  - /fisheye_depth/nearest
+  - /fisheye_depth/clearance
+  - /fisheye_depth/fisheye_front_left/depth/image
+  - /fisheye_depth/fisheye_front_left/depth/camera_info
+  - /fisheye_depth/fisheye_front_left/depth/compressed
+  - /fisheye_depth/fisheye_front_left/view/compressed
+  - /fisheye_depth/fisheye_front_right/depth/image
+  - /fisheye_depth/fisheye_front_right/depth/camera_info
+  - /fisheye_depth/fisheye_front_right/depth/compressed
+  - /fisheye_depth/fisheye_front_right/view/compressed
+  - /fisheye_depth/fisheye_side_left/depth/image
+  - /fisheye_depth/fisheye_side_left/depth/camera_info
+  - /fisheye_depth/fisheye_side_left/depth/compressed
+  - /fisheye_depth/fisheye_side_left/view/compressed
+  - /fisheye_depth/fisheye_side_right/depth/image
+  - /fisheye_depth/fisheye_side_right/depth/camera_info
+  - /fisheye_depth/fisheye_side_right/depth/compressed
+  - /fisheye_depth/fisheye_side_right/view/compressed
+  - /fisheye_depth/fisheye_rear_left/depth/image
+  - /fisheye_depth/fisheye_rear_left/depth/camera_info
+  - /fisheye_depth/fisheye_rear_left/depth/compressed
+  - /fisheye_depth/fisheye_rear_left/view/compressed
+  - /fisheye_depth/fisheye_rear_right/depth/image
+  - /fisheye_depth/fisheye_rear_right/depth/camera_info
+  - /fisheye_depth/fisheye_rear_right/depth/compressed
+  - /fisheye_depth/fisheye_rear_right/view/compressed
+  - /tf_static
+subscribes:
+  - /fisheye_front_left/image_raw/compressed
+  - /fisheye_front_right/image_raw/compressed
+  - /fisheye_side_left/image_raw/compressed
+  - /fisheye_side_right/image_raw/compressed
+  - /fisheye_rear_left/image_raw/compressed
+  - /fisheye_rear_right/image_raw/compressed
+  - /scene_camera/depth/image_rect_raw
+  - /scene_camera/depth/camera_info
+  - /base/odom
+  - /tf
+  - /tf_static

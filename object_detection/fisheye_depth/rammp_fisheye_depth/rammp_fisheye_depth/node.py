@@ -117,7 +117,8 @@ def main():  # noqa: C901 - one node, laid out in order
         k: node.declare_parameter(k, v).value
         for k, v in {
             "calibration": "",
-            "zipdepth": "",
+            # the image bakes the checkpoint in and names it in ZIPDEPTH_CHECKPOINT
+            "zipdepth": os.environ.get("ZIPDEPTH_CHECKPOINT", ""),
             "engine": "",
             "masks": "",
             "bev_masks": "",
@@ -707,10 +708,12 @@ def main():  # noqa: C901 - one node, laid out in order
     th.start()
     th2 = threading.Thread(target=finisher, daemon=True)
     th2.start()
+    from rclpy.executors import ExternalShutdownException
+
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass  # Ctrl+C, or docker stop's SIGTERM (rclpy shuts the context down)
     finally:
         stop.set()
         th.join(timeout=5)
