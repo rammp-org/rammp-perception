@@ -8,6 +8,7 @@ object_detection/odom3d/scripts/record_bag.sh                    # scene + wrist
 object_detection/odom3d/scripts/record_bag.sh --duration 120     # stops by itself after 2 min
 object_detection/odom3d/scripts/record_bag.sh --no-wrist         # scene camera only
 object_detection/odom3d/scripts/record_bag.sh --no-perception    # cameras only, to rerun the detector on the bag
+object_detection/odom3d/scripts/record_bag.sh --no-check         # no 5 s topic check: start it, then (re)start the stack
 ```
 
 Ctrl+C stops it; it then prints each topic's count.
@@ -24,6 +25,9 @@ replay. `--topic T ...` adds any other topic.
 
 Before recording, `check_topics.py` listens for 5 s and prints each topic's rate and data rate. It stops if a
 required topic is silent or not advertised, or if the disk can't hold `--duration` (default estimate 5 min).
+`--no-check` skips this (it only checks for 20 GB free) and records every topic as soon as it is published, so a
+recording started before the stack (re)starts also has its startup; a topic that never comes up is just missing
+from the bag.
 On snorlax the scene camera and perception are ~23 MB/s; the wrist camera adds about as much again.
 
 The detections' message type comes from `rammp_perception_interfaces`. The base ROS install lacks it, so the
