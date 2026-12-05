@@ -121,6 +121,15 @@ What keeps it there:
 - `pipelined:=true` finishes each frame (zones, drawing, publishing) in a second thread while the next
   frame's depth runs: ~13 Hz instead of 10, but ~20 ms more delay, since the GPU is then the limit.
 
+## Recording for the UI
+
+`scripts/record_ui_bag.sh [out dir] [--duration S]`, on the robot, records the six fisheyes, the scene
+camera's colour and depth, the depth node's outputs and the calibration (`/tf_static`, `/tf`, odometry,
+joint states) into one MCAP bag under `~/bags/ui/<date_time>/`: about 30 MB/s. It checks the cameras' rates,
+that the depth node publishes (`--no-depth` to record without it) and that `/tf_static`'s fisheye mounts are
+the deployment's `transforms/cameras.yaml` (a `static_tf` started before a pull keeps the old ones) before it
+starts, and lists each topic's count after. `--help` has the rest.
+
 ## Offline
 
 ```bash
