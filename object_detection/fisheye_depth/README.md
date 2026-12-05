@@ -20,11 +20,21 @@ Python package `rammp_fisheye_depth`. Offline from a bag for now; the ROS node c
 1. **Metric and consistent** (`align.py`). Each view gets its own map, `1/z = a·pred + b`, fitted to 3D
    points:
 
-   - **Reference:** one view has metric depth. On the robot that's the scene camera's stereo depth. Here it's
-     `fisheye_front_left`'s central view fitted to the floor (`reference_from_floor`).
+   - **Reference** (`scene.py`): the scene camera's stereo depth, metric on its own, as points in
+     `base_link`. Every view whose floor those points reach is fitted to them, and becomes a reference.
+     Only the points on the floor are used (`scene_points:=floor`). The scene camera looks down from
+     0.9 m, the fisheyes from 0.4–0.5 m, so much of what it sees (a table top, a counter) the fisheyes see
+     from below or not at all. On snorlax at a table (2026-12-05), fitting the front fisheye to all the
+     points left 36% median error on the floor; to the floor points, 3.4%.
+   - **Without scene depth** (offline, or none arriving): `fisheye_front_left`'s central view fitted to the
+     floor (`reference_from_floor`).
    - **Same fisheye:** views share the camera's centre, so a pixel's ray continues into the next view.
    - **Other fisheyes:** an aligned view's depth is projected into its neighbour.
-   - **Floor:** each view's floor pixels, found by RANSAC on the floor plane, are a second anchor.
+   - **Floor:** each view's floor pixels, found by RANSAC on the floor plane, are a second anchor, and the
+     only one for views nothing links (with one view per camera, the side and rear ones). Its scale is only
+     as good as the floor's height in `base_link`, so the node measures that with the scene camera at
+     start-up (`floor_auto`): −0.076 m on snorlax, where the design value was −0.055 m and the planner's
+     floor layer is at 0.0 m. A 5 cm error there is about 10% of scale on a 0.47 m-high camera.
    - Views are aligned breadth first from the reference, then refitted against all their aligned
      neighbours in a few sweeps, so error doesn't pile up at the end of one chain.
 
@@ -58,7 +68,28 @@ A deployment publishes them from `transforms/cameras.yaml` instead.
 - `/fisheye_depth/<camera>/depth/compressed`: each central view beside its depth;
 - `/fisheye_depth/nearest` and `/fisheye_depth/clearance`.
 
-Without `self_map`, it learns one while `/base/odom` shows the robot moving, and saves it on exit.
+Without `self_map`, it learns one while `/base/odom` shows the robot moving, and saves it on exit. A self-map
+is only valid for the calibration it was learned with: learn a new one after the mounts change.
+
+**Scale from the scene camera.** It subscribes to `scene_depth_topic` (`/scene_camera/depth/image_rect_raw`,
+16-bit mm registered to the colour image, raw like the fisheyes) and `scene_info_topic`, and reads the
+camera's mount from TF (`base_frame` ← the depth image's frame). The OAK stamps its depth ~0.1 s before it
+arrives (the fisheyes: under 10 ms), so the depth matching the newest fisheye set hasn't arrived yet. The
+newest earlier one within `scene_max_skew` (0.25 s) is used, moved by the chair's motion between the two
+stamps through `odom_frame` on TF. Every 20 frames the log says which views the scene camera scaled
+(points, share agreeing) and how the rest were linked. Parameters:
+
+| parameter                         | default       | meaning                                                                 |
+| --------------------------------- | ------------- | ----------------------------------------------------------------------- |
+| `scene_depth_topic`               | as above      | `""`: no scene camera, the floor fit only                               |
+| `scene_points`                    | `floor`       | `all`: fit views to every point, not just the floor's                   |
+| `floor_auto`                      | `true`        | measure the floor's height (median over `floor_frames`, 10) at start-up |
+| `floor_z`                         | 0.0           | where that search centres (±0.3 m), and the height used without it      |
+| `floor_wait`                      | 10 s          | then `floor_z` is used if the scene camera saw no floor                 |
+| `scene_max_skew` / `scene_stride` | 0.25 s / 2 px | depth older than this is not used / its pixel grid                      |
+
+The fisheye mounts come from `calibration`, not TF, so a deployment's `static_tf` that has not yet picked
+up a new `cameras.yaml` (it reads it once, at start-up) doesn't put the depth in the wrong place.
 
 `-p engine:=<file.engine>` runs ZipDepth as a TensorRT engine (`TrtZipDepth`) instead of PyTorch; `zipdepth`
 is then only the fallback. Build it on the Jetson from the ONNX export (input `image`, RGB 0-1, output `depth`)
@@ -74,6 +105,7 @@ capture to published. Measured with sheppy's other nodes running (the scene segm
 | JPEG decode (half size, a thread per camera)        | 9     |
 | ZipDepth, 6 views, TensorRT FP16 (PyTorch FP16: 33) | 16-28 |
 | reference + applying the latest alignment           | 7     |
+| scene camera depth to points, motion compensated    | 5-8   |
 | obstacle points                                     | 8     |
 | surround view (GPU)                                 | 13    |
 | zones                                               | 7     |
@@ -110,4 +142,6 @@ uv run --with numpy --with pyyaml --with opencv-python-headless --with pytest py
 ```
 
 The tests use synthetic scenes: the lens round trip, upright views on an upside-down camera, the floor
-reference and alignment, zones and mounts. They need no network, camera or ROS.
+reference and alignment, the scene camera's points (the floor's height, a view fitted to another camera's
+points despite what it can't see), zones, mounts and the raw message parsers. They need no network, camera or
+ROS.
