@@ -27,8 +27,10 @@ RUN curl -fsSL https://repo.download.nvidia.com/jetson/jetson-ota-public.asc -o 
 
 # torch and torchvision come from rammp-cuda (the Jetson CUDA build) and numpy stays at its pin: ZipDepth's own
 # requirements (torch >= 2.12, numpy >= 2) would replace both, so it is installed without its dependencies and
-# only what its inference imports is added. onnx exports the TensorRT engine on first start.
-RUN python3 -m pip install --no-cache-dir numpy==1.26.4 opencv-python-headless==4.11.0.86 tqdm==4.67.1 onnx==1.23.2
+# only what its inference imports is added (cv2, tqdm, and matplotlib for its colormap module; turbojpeg is
+# optional). onnx exports the TensorRT engine on first start.
+RUN python3 -m pip install --no-cache-dir numpy==1.26.4 opencv-python-headless==4.11.0.86 tqdm==4.67.1 \
+      matplotlib==3.9.4 onnx==1.23.2
 
 ARG ZIPDEPTH_SHA=91f3fd21e131641f51e8d35736d1958350180e3a
 RUN git clone https://github.com/fabiotosi92/ZipDepth.git /opt/ZipDepth \
@@ -38,7 +40,8 @@ RUN git clone https://github.com/fabiotosi92/ZipDepth.git /opt/ZipDepth \
 
 # numpy-heavy per-frame work (alignment, points, zones) in a few threads: a multi-threaded OpenBLAS pool only burns
 # cores (see the rfdetr Dockerfile).
-ENV OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 ZIPDEPTH_CHECKPOINT=/opt/ZipDepth/checkpoints/zipdepth_base.pth
+ENV OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 ZIPDEPTH_CHECKPOINT=/opt/ZipDepth/checkpoints/zipdepth_base.pth \
+    MPLBACKEND=Agg MPLCONFIGDIR=/tmp/matplotlib
 
 COPY object_detection/fisheye_depth/rammp_fisheye_depth /module_ws/src/rammp_fisheye_depth
 WORKDIR /module_ws
