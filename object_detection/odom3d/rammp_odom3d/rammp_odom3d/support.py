@@ -223,7 +223,10 @@ class SupportGrid:
         gi, gj, k = ci_[node] - ci_[node].min(), cj_[node] - cj_[node].min(), k[node]
         grid = np.full((gi.max() + 1, gj.max() + 1), -1, np.int64)
         grid[gi, gj] = np.arange(len(node))
-        b, src, dst = int(p["bridge"]), [], []
+        e = np.zeros(
+            0, np.int64
+        )  # a lone cell has no neighbours, so start with no edges rather than none at all
+        b, src, dst = int(p["bridge"]), [e], [e]
         for di in range(0, b + 1):
             for dj in range(-b, b + 1):
                 if di == 0 and dj <= 0:

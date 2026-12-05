@@ -205,10 +205,21 @@ For each detection it reads the registered depth under the object's mask, lifts 
 tracked objects of the same class group (`fridge`, `microwave`, `table`, `food container` with `drink cup`). The
 cost is the 3D gap to the object's extent plus the overlap with its projected box. A label flip within a group does
 not change an id. A new object needs 3 detections over at least 0.3 s, one of them confident, and a plausible size
-and height for its class: a fridge stands on the floor and is over 0.45 m tall, a table top is 0.35 to 1.25 m high.
-An object out of view or behind something is kept, and gets its old id back when it is seen again. Every camera
-frame, each object's box is drawn from the camera's current pose, so boxes follow the objects while the chair turns,
-and the detector's latency is made up for.
+and height for its class: a fridge stands on the floor and is over 0.45 m tall. A detection cut by the left or right
+image side may start an object too, but its 3D centre is biased toward the visible part, so it needs 6 detections
+(`cut_birth_hits`), and it starts nothing within the class's maximum size of an object already confirmed (it is that
+object seen in part). An object out of view or behind something is kept, and gets its old id back when it is seen
+again. Every camera frame, each object's box is drawn from the camera's current pose, so boxes follow the objects
+while the chair turns, and the detector's latency is made up for.
+
+**The table is the counter under the microwave.** With `table_source: under_microwave` (the default) the detector's
+tables are ignored: on the robot they were mostly the wrong table, one in the background metres away. Instead every
+depth frame's upward-facing points vote into a top-down grid in `odom` (`rammp_odom3d.support`), and the table is the
+horizontal surface a confirmed microwave stands on: the cells at the microwave's bottom height (±8 cm) around its
+footprint, grown to the connected surface while the height changes smoothly (a counter's measured height drifts a few
+cm across it) and across one-cell gaps (the stereo shadow beside the microwave). It keeps one id, grows as more of it
+comes into view, never decays, and its box covers only the part in view. With no confirmed microwave there is no
+table; two microwaves on one counter share it. `table_source: detector` restores the detector's tables.
 
 ### Wiring
 
@@ -268,11 +279,24 @@ object went from 1.0 to 1.4–2.2 on the flatbot bags.
 | `depth_slop_s`        | `0.02`                               | how far apart in time a depth frame may be from its detections               |
 | `tf_wait_s`           | `0.08`                               | how long to wait for odometry at a frame's stamp before using the newest     |
 | `sensor_qos`          | `sensor_data`                        | `reliable` for bag playback                                                  |
-| `tracker_params`      | empty                                | YAML overrides of `rammp_odom3d.core.DEFAULTS`                               |
+| `tracker_params`      | empty                                | YAML overrides of `rammp_odom3d.core.DEFAULTS`, e.g. the ones below          |
 | `label_kinds`         | empty                                | YAML overrides of the label → class group map                                |
+
+`tracker_params` keys added for the table and cut-off objects (see `core.DEFAULTS` for the rest):
+
+| Key                 | Default           | Meaning                                                                       |
+| ------------------- | ----------------- | ----------------------------------------------------------------------------- |
+| `table_source`      | `under_microwave` | `under_microwave`: the surface a confirmed microwave stands on; `detector`    |
+| `table_margin_m`    | `0.30`            | how far around the microwave's footprint its counter is looked for            |
+| `table_z_tol_m`     | `0.08`            | the counter's height within this of the microwave's bottom                    |
+| `table_min_area_m2` | `0.04`            | smaller flat patches are not a table                                          |
+| `table_period_s`    | `1.0`             | a found table is regrown this often, a missing one looked for 4x as often     |
+| `cut_birth_hits`    | `6`               | detections an object started from a box cut by the image side needs (else 3)  |
+| `support`           | `{}`              | overrides of `rammp_odom3d.support.SUPPORT_DEFAULTS` (grid, sampling, fading) |
 
 Measured on the flatbot bags (2026-11-10, two runs of about 50 s, RF-DETR-Seg S at 5 Hz): 1 id per object and 0 id
 switches, against 11–12 ids per object and 127–131 switches for the segmenter's ByteTrack, and boxes that overlap
-the current frame's detection by IoU 0.93 against 0.72–0.76. On a desktop CPU it takes about 5 ms per detection
-message and under 1 ms per camera frame, about 17% of one core in all, and publishes 50–55 ms (p50) after the
-camera stamp. It logs these numbers every 10 s.
+the current frame's detection by IoU 0.93 against 0.72–0.76. On a desktop CPU it takes about 4 ms per detection
+message and under 1 ms per camera frame, and publishes 50–55 ms (p50) after the camera stamp. On the Jetson Orin, with
+the whole stack running, a detection message takes 13–20 ms (median) and up to ~31 ms (p95; the table is regrown once
+a second), against 8–10 ms without the table (2026-12-05 bags). It logs these numbers every 10 s.

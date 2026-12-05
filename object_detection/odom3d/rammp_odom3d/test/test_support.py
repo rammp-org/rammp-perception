@@ -99,3 +99,11 @@ def test_grid_grows_past_its_first_allocation():
     s = query(g)
     assert s is not None and len(s["cells"]) == 3000
     assert np.isclose(g.cell(59, 49)[int((0.701 - 0.2) / 0.02)], 10.0)
+
+
+def test_a_single_cell_is_a_surface_not_a_crash():
+    # one seed and no neighbours: no edges at all (the caller drops it as smaller than table_min_area_m2)
+    g = grid()
+    put(g, [(0, 0)], 0.701)
+    s = query(g)
+    assert s is not None and len(s["cells"]) == 1
