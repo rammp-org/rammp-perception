@@ -24,6 +24,9 @@ SUPPORT_DEFAULTS = dict(
     min_frac=0.0,  # and at least this share of the cell's votes: a horizontal surface's points sit at one height
     forget=0.998,  # per update: old votes fade, so moved things drop out
     max_extent=4.0,  # m, a surface grows at most this far from its seed
+    grow_votes=4.0,  # votes near the height for a cell the surface grows into (seeds need min_votes)
+    step_bins=1,  # height bins a surface may rise or fall from one cell to the next as it grows
+    bridge=2,  # cells: the surface grows across gaps up to bridge - 1 cells wide (1 = 8-connected)
 )
 
 
@@ -119,32 +122,53 @@ class SupportGrid:
             min(kb + 3, k1 - k0),
         )  # +-2 bins (4 cm) around the peak
         zh = float((hist[lo_k:hi_k] * zc[lo_k:hi_k]).sum() / hist[lo_k:hi_k].sum())
-        a0, a1 = k0 + lo_k, k0 + hi_k
+        kb += k0
 
-        def on(c):
-            a = self.cells.get(c)
-            if a is None:
-                return False
-            v = a[a0:a1].sum()
-            return v >= p["min_votes"] and v >= p["min_frac"] * a.sum()
+        # each cell's own height (its strongest 3-bin layer within z +- tol) and the votes there: a counter's measured
+        # height drifts a few cm across it (depth bias at grazing angles, a slightly tilted camera), so the fill below
+        # follows that slope from cell to cell instead of cutting at one height band (2026-12-05_111343: 0.67 m near
+        # the microwave, 0.70-0.72 m at the back, and the table jumped from 0.09 to 0.32 m2 when the band moved 1 cm)
+        memo = {}
+
+        def layer(c):
+            if c not in memo:
+                a = self.cells.get(c)
+                if a is None:
+                    memo[c] = None
+                else:
+                    w = np.convolve(a[k0:k1], np.ones(3), "same")
+                    k = int(np.argmax(w))
+                    v = float(w[k])
+                    memo[c] = (k0 + k, v) if v >= p["min_frac"] * a.sum() else None
+            return memo[c]
+
+        def on(c, need, near_k, dk):
+            h = layer(c)
+            return h is not None and h[1] >= need and abs(h[0] - near_k) <= dk
 
         seeds = [
-            (i, j) for i in range(i0, i1 + 1) for j in range(j0, j1 + 1) if on((i, j))
+            (i, j)
+            for i in range(i0, i1 + 1)
+            for j in range(j0, j1 + 1)
+            if on((i, j), p["min_votes"], kb, 2)
         ]
         if not seeds:
             return None
-        # flood fill at that height, bounded so one surface cannot run along a whole room
+        # flood fill, each step to a neighbour at most step_bins higher or lower, all within z +- tol, and bounded
+        # so one surface cannot run along a whole room
         lim = int(p["max_extent"] / p["res"])
         ci, cj = (i0 + i1) // 2, (j0 + j1) // 2
         seen, stack = set(seeds), list(seeds)
+        nb = range(-int(p["bridge"]), int(p["bridge"]) + 1)
         while stack:
-            i, j = stack.pop()
-            for di in (-1, 0, 1):
-                for dj in (-1, 0, 1):
-                    c = (i + di, j + dj)
+            c0 = stack.pop()
+            k_here = layer(c0)[0]
+            for di in nb:
+                for dj in nb:
+                    c = (c0[0] + di, c0[1] + dj)
                     if c in seen or abs(c[0] - ci) > lim or abs(c[1] - cj) > lim:
                         continue
-                    if on(c):
+                    if on(c, p["grow_votes"], k_here, p["step_bins"]):
                         seen.add(c)
                         stack.append(c)
         cells = (np.array(sorted(seen), float) + 0.5) * p["res"]
