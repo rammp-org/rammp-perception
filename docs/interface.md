@@ -315,39 +315,40 @@ distance to the outline. About 5 Hz on the Orin with the stack running.
 
 ### Topics
 
-| Topic                                                          | Type                             | Direction | Notes                                                        |
-| -------------------------------------------------------------- | -------------------------------- | --------- | ------------------------------------------------------------ |
-| `/fisheye_*/image_raw/compressed` (six)                        | `sensor_msgs/CompressedImage`    | in        | the fisheyes                                                 |
-| `/scene_camera/depth/image_rect_raw`                           | `sensor_msgs/Image`              | in        | 16UC1 mm, registered to colour: the metric reference         |
-| `/scene_camera/color/camera_info`                              | `sensor_msgs/CameraInfo`         | in        |                                                              |
-| `/base/odom`                                                   | `nav_msgs/Odometry`              | in        | learning the robot's own parts while moving                  |
-| `/fisheye_depth/<camera>/depth/image`                          | `sensor_msgs/Image`              | out       | metric depth, 16UC1 mm (0 = unknown), 416 × 256, each frame  |
-| `/fisheye_depth/<camera>/depth/camera_info`                    | `sensor_msgs/CameraInfo`         | out       | its pinhole intrinsics, frame `<camera>_depth_view`          |
-| `/fisheye_depth/nearest`                                       | `std_msgs/Float32`               | out       | nearest obstacle to the chair's outline, m (2.0 = none)      |
-| `/fisheye_depth/clearance`                                     | `std_msgs/Float32MultiArray`     | out       | 72 sectors from straight behind, counter-clockwise, m        |
-| `/fisheye_depth/zone`                                          | `visualization_msgs/MarkerArray` | out       | the zone edge coloured by distance, and the chair outline    |
-| `/fisheye_depth/obstacles`                                     | `sensor_msgs/PointCloud2`        | out       | the obstacle points, `base_link`                             |
-| `/fisheye_depth/surround/compressed`                           | `sensor_msgs/CompressedImage`    | out       | the surround view with the zone, ±3 m at 1 cm                |
-| `/fisheye_depth/<camera>/depth/compressed`, `/view/compressed` | `sensor_msgs/CompressedImage`    | out       | colourised depth and its view, for viewing (every 5th frame) |
-| `/tf_static`                                                   | `tf2_msgs/TFMessage`             | out       | `base_link → <camera>_depth_view`, once                      |
+| Topic                                                          | Type                             | Direction | Notes                                                                                              |
+| -------------------------------------------------------------- | -------------------------------- | --------- | -------------------------------------------------------------------------------------------------- |
+| `/fisheye_*/image_raw/compressed` (six)                        | `sensor_msgs/CompressedImage`    | in        | the fisheyes                                                                                       |
+| `/scene_camera/depth/image_rect_raw`                           | `sensor_msgs/Image`              | in        | 16UC1 mm, registered to colour: the metric reference                                               |
+| `/scene_camera/color/camera_info`                              | `sensor_msgs/CameraInfo`         | in        |                                                                                                    |
+| `/base/odom`                                                   | `nav_msgs/Odometry`              | in        | learning the robot's own parts while moving                                                        |
+| `/fisheye_depth/<camera>/depth/image`                          | `sensor_msgs/Image`              | out       | metric depth, 16UC1 mm (0 = unknown), 416 × 256, each frame                                        |
+| `/fisheye_depth/<camera>/depth/camera_info`                    | `sensor_msgs/CameraInfo`         | out       | its pinhole intrinsics, frame `<camera>_depth_view`                                                |
+| `/fisheye_depth/nearest`                                       | `std_msgs/Float32`               | out       | nearest obstacle to the chair's outline, m (2.0 = none seen near); NaN = unknown, treat as blocked |
+| `/fisheye_depth/clearance`                                     | `std_msgs/Float32MultiArray`     | out       | 72 sectors from straight behind, counter-clockwise, m; NaN = unknown, treat as blocked             |
+| `/fisheye_depth/zone`                                          | `visualization_msgs/MarkerArray` | out       | the zone edge coloured by distance, and the chair outline                                          |
+| `/fisheye_depth/obstacles`                                     | `sensor_msgs/PointCloud2`        | out       | the obstacle points, `base_link`                                                                   |
+| `/fisheye_depth/surround/compressed`                           | `sensor_msgs/CompressedImage`    | out       | the surround view with the zone, ±3 m at 1 cm                                                      |
+| `/fisheye_depth/<camera>/depth/compressed`, `/view/compressed` | `sensor_msgs/CompressedImage`    | out       | colourised depth and its view, for viewing (every 5th frame)                                       |
+| `/tf_static`                                                   | `tf2_msgs/TFMessage`             | out       | `base_link → <camera>_depth_view`, once                                                            |
 
 ### Parameters
 
-| Parameter                       | Default                              | Meaning                                                                    |
-| ------------------------------- | ------------------------------------ | -------------------------------------------------------------------------- |
-| `calibration`                   | (required)                           | the fisheyes' intrinsics and mounts (`calibration.json`)                   |
-| `masks` / `bev_masks`           | none                                 | folders of `<camera>.png`, the robot's own parts (white = keep)            |
-| `robot`                         | none                                 | rammp-deployments robot config: the chair's boxes                          |
-| `self_map`                      | learned                              | the robot's own parts (`.npz`); learned while moving if empty              |
-| `rate`                          | 5.0                                  | frames a second at most                                                    |
-| `views`                         | 1                                    | views per fisheye (2 or 3: wider, slower)                                  |
-| `publish_depth`                 | true                                 | the metric depth topics                                                    |
-| `publish_views` / `views_every` | true / 5                             | the colourised depth and view images, every n-th frame                     |
-| `scene_depth_topic`             | `/scene_camera/depth/image_rect_raw` | `""`: no scene camera, the reference camera's floor fit only               |
-| `scene_points`                  | `floor`                              | `all`: fit views to every scene point, not just the floor's                |
-| `floor_auto` / `floor_z`        | true / 0.0                           | measure the floor's height at start-up (searched ±0.3 m around `floor_z`)  |
-| `engine_cache`                  | none (fragment: `/cache/engines`)    | TensorRT engine cache, built there on first start (~6 min); mount a volume |
-| `engine`                        | none                                 | a ZipDepth TensorRT engine file instead of the cache's                     |
+| Parameter                       | Default                              | Meaning                                                                                                         |
+| ------------------------------- | ------------------------------------ | --------------------------------------------------------------------------------------------------------------- |
+| `calibration`                   | (required)                           | the fisheyes' intrinsics and mounts (`calibration.json`)                                                        |
+| `masks` / `bev_masks`           | none                                 | folders of `<camera>.png`, the robot's own parts (white = keep)                                                 |
+| `robot`                         | none                                 | rammp-deployments robot config: the chair's boxes                                                               |
+| `self_map`                      | none (fragment: the robot's)         | the robot's own parts (`.npz`), learned offline                                                                 |
+| `learn_self_map`                | false                                | learn the self-map while driving in the open, save it to `$HOME` on exit                                        |
+| `rate`                          | 5.0                                  | frames a second at most                                                                                         |
+| `views`                         | 1                                    | views per fisheye (2 or 3: wider, slower)                                                                       |
+| `publish_depth`                 | true                                 | the metric depth topics                                                                                         |
+| `publish_views` / `views_every` | true / 5                             | the colourised depth and view images, every n-th frame                                                          |
+| `scene_depth_topic`             | `/scene_camera/depth/image_rect_raw` | `""`: no scene camera, the reference camera's floor fit only                                                    |
+| `scene_points`                  | `floor`                              | `all`: fit views to every scene point, not just the floor's                                                     |
+| `floor_auto` / `floor_z`        | true / 0.0                           | measure the floor's height at start-up (searched ±0.3 m around `floor_z`)                                       |
+| `engine_cache`                  | none (fragment: `/cache/engines`)    | TensorRT engine cache; built there in the background on first start (~6 min, PyTorch meanwhile); mount a volume |
+| `engine`                        | none                                 | a ZipDepth TensorRT engine file instead of the cache's                                                          |
 
 The rest (`align`, `align_period`, `pipelined`, `decode_scale`, `scene_max_skew`, ...) are in
 [`object_detection/fisheye_depth/README.md`](https://github.com/rammp-org/rammp-perception/blob/dev/object_detection/fisheye_depth/README.md).

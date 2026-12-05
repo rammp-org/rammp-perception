@@ -104,6 +104,14 @@ def ensure_engine(checkpoint, cache_dir, batch, height=256, width=416, log=print
     if os.path.exists(path):
         return path
     os.makedirs(cache_dir, exist_ok=True)
+    # a build stopped part way (the node stopped during it) leaves its work folder: cleared once it is an hour
+    # old, far longer than a build takes, so a build still running elsewhere is never touched
+    import glob
+    import time
+
+    for old in glob.glob(os.path.join(cache_dir, "build-zipdepth-*")):
+        if time.time() - os.path.getmtime(old) > 3600:
+            shutil.rmtree(old, ignore_errors=True)
     work = tempfile.mkdtemp(prefix="build-zipdepth-", dir=cache_dir)
     try:
         log(f"building {os.path.basename(path)} (once; takes a few minutes)")

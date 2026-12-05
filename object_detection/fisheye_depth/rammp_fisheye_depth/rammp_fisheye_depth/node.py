@@ -12,13 +12,17 @@ Publishes, all in base_link:
                                           unknown), every frame (publish_depth), in frame <camera>_depth_view
   /fisheye_depth/<camera>/depth/camera_info  its pinhole intrinsics (no distortion); <camera>_depth_view (an
                                           upright view at the fisheye's centre) is on /tf_static
-  /fisheye_depth/nearest                  std_msgs/Float32: the nearest clearance, m (NaN: nothing seen)
+  /fisheye_depth/nearest                  std_msgs/Float32: the nearest clearance, m; NaN = nothing seen: unknown,
+                                          treat as blocked (a check like nearest < limit is false for NaN)
   /fisheye_depth/clearance                std_msgs/Float32MultiArray: clearance per sector (sectors about the
-                                          outline centre, from -pi, counter-clockwise)
+                                          outline centre, from -pi, counter-clockwise); NaN = unknown, as above
 
-Parameters: calibration (calibration.json), zipdepth (checkpoint), masks / bev_masks (folders of <camera>.png),
-robot (rammp-deployments robot config: the outline), self_map (.npz; empty = learn it while /base/odom shows
-the robot moving), rate, views (per camera: 1, 2 or 3; fewer is faster), sweeps, reference_camera,
+Parameters: calibration (calibration.json; the node exits at start without it), zipdepth (checkpoint), masks /
+bev_masks (folders of <camera>.png), robot (rammp-deployments robot config: the outline), self_map (.npz: the
+robot's own parts, learned offline), learn_self_map (learn the self-map while /base/odom shows the robot moving
+and save it to $HOME on exit, for committing as the robot's self_map: driving in the open, never in normal use,
+where a wall that stays beside the moving chair would be learned as robot), engine_cache (TensorRT engines: one
+built there in a background thread on first start while PyTorch runs, then switched to), rate, views (per camera: 1, 2 or 3; fewer is faster), sweeps, reference_camera,
 image_topic (with {name}), publish_views (every views_every-th frame), decode_scale (1, 2, 4), gpu_surround,
 align ("background": the full alignment in a worker thread every align_period s, frames use its latest
 result; or "every_frame").
@@ -125,6 +129,7 @@ def main():  # noqa: C901 - one node, laid out in order
             "bev_masks": "",
             "robot": "",
             "self_map": "",
+            "learn_self_map": False,
             "rate": 5.0,
             "sweeps": 0,
             "views": 1,
@@ -162,6 +167,15 @@ def main():  # noqa: C901 - one node, laid out in order
         raise SystemExit(
             "set the calibration parameter, and zipdepth (checkpoint) or engine (TensorRT)"
         )
+    # fail at start, loudly, rather than run and never publish: a deployment without the robot's fisheye files
+    if not os.path.isfile(p["calibration"]):
+        raise SystemExit(
+            f"no fisheye calibration at {p['calibration']}: the robot's config needs fisheye/calibration.json "
+            "(rammp-suite-software calibration/fisheye)"
+        )
+    for key in ("masks", "bev_masks"):
+        if p[key] and not os.path.isdir(p[key]):
+            log.warn(f"{key}: no folder {p[key]}; the robot's own parts are not masked")
 
     def read_masks(d):
         return {
@@ -178,19 +192,23 @@ def main():  # noqa: C901 - one node, laid out in order
     )
     net = None
     engine = p["engine"]
+    # a TensorRT net built in the background, for the frame worker to switch to, and its build thread
+    upgrade = {"net": None, "thread": None}
+    build_in_background = False
     if not engine and p["engine_cache"] and p["zipdepth"]:
-        # the engine for this checkpoint, TensorRT and batch from the cache volume, built there once first (a
-        # few minutes, during which nothing is published) when there is none
+        # the engine for this checkpoint, TensorRT and batch from the cache volume: loaded now if it is there;
+        # built otherwise (once, a few minutes) in a daemon thread while PyTorch runs, so frames are published
+        # meanwhile and a stop during the build is not held up by it
         try:
-            from .engine import ensure_engine
+            from .engine import engine_path
 
-            engine = ensure_engine(
-                p["zipdepth"],
-                p["engine_cache"],
-                batch=len(CAMERAS) * len(VIEWS[p["views"]][0]),
-                log=log.info,
-            )
-        except Exception as e:  # no TensorRT in the image, or the build failed: PyTorch
+            batch = len(CAMERAS) * len(VIEWS[p["views"]][0])
+            cached = engine_path(p["engine_cache"], p["zipdepth"], batch, 256, 416)
+            if os.path.exists(cached):
+                engine = cached
+            else:
+                build_in_background = True
+        except Exception as e:  # no TensorRT in the image: PyTorch
             log.warn(
                 f"no TensorRT engine ({type(e).__name__}: {e} at {where(e)}); using PyTorch"
             )
@@ -208,10 +226,47 @@ def main():  # noqa: C901 - one node, laid out in order
             )
     if net is None:
         net = ZipDepth(p["zipdepth"], fp16=p["fp16"])
-    self_map = SelfMap.load(p["self_map"]) if p["self_map"] else SelfMap(outline=poly)
-    learn_self = not p["self_map"]
+    if build_in_background:
+
+        def build():
+            try:
+                from .engine import ensure_engine
+
+                path = ensure_engine(
+                    p["zipdepth"], p["engine_cache"], batch=batch, log=log.info
+                )
+                upgrade["net"] = TrtZipDepth(path)
+                log.info(f"ZipDepth on TensorRT from the next frame: {path}")
+            except Exception as e:  # the build failed: stay on PyTorch
+                log.warn(
+                    f"TensorRT engine build failed ({type(e).__name__}: {e} at {where(e)}); staying on PyTorch"
+                )
+
+        upgrade["thread"] = threading.Thread(
+            target=build, daemon=True, name="engine-build"
+        )
+        upgrade["thread"].start()
+    # the robot's own parts: a self-map learned offline (learn_self_map while driving in the open) and loaded;
+    # never learned in normal use, where a wall that stays beside the moving chair would be learned as robot
+    learn_self = bool(p["learn_self_map"])
+    self_map = None
+    if p["self_map"] and os.path.isfile(p["self_map"]):
+        self_map = SelfMap.load(p["self_map"])
+    elif p["self_map"]:
+        log.error(
+            f"no self-map at {p['self_map']}: robot parts beyond the outline margin may read as obstacles"
+        )
+    if self_map is None and learn_self:
+        self_map = SelfMap(outline=poly)
     log.info(
-        f"ZipDepth ready; outline {len(poly)} corners; self-map {'from ' + p['self_map'] if p['self_map'] else 'learned while moving'}"
+        f"ZipDepth ready; outline {len(poly)} corners; self-map "
+        + (
+            f"from {p['self_map']}"
+            if self_map is not None and not learn_self
+            else "learned while moving (learn_self_map), saved on exit"
+            if learn_self
+            else "none"
+        )
     )
 
     latest, lock = {}, threading.Lock()
@@ -514,7 +569,25 @@ def main():  # noqa: C901 - one node, laid out in order
             return
         stamps = [v[0] for v in got.values()]
         if max(stamps) - min(stamps) > p["max_skew"]:
-            return  # a camera is behind; the next tick has a matching set
+            # a camera is behind; the next tick usually has a matching set. One that stays behind stops every
+            # frame, so say which
+            state["skew_since"] = state.get("skew_since") or time.monotonic()
+            if (
+                time.monotonic() - state["skew_since"] > 1.0
+                and time.monotonic() - state["last_warn"] > 5
+            ):
+                newest = max(stamps)
+                late = ", ".join(
+                    f"{c} {newest - got[c][0]:.2f} s"
+                    for c in CAMERAS
+                    if newest - got[c][0] > p["max_skew"]
+                )
+                log.warn(
+                    f"no matching image set: behind the newest by more than max_skew: {late}"
+                )
+                state["last_warn"] = time.monotonic()
+            return
+        state["skew_since"] = None
         if state["done"] is not None and max(stamps) <= state["done"]:
             # nothing new since the last set: publish nothing rather than the same clearance again
             if time.monotonic() - state["last_warn"] > 5:
@@ -607,6 +680,15 @@ def main():  # noqa: C901 - one node, laid out in order
                 f"pipeline for {w}x{h} images, {len(state['pipe'].views)} views, floor z {floor_z:+.3f} m"
             )
         pipe = state["pipe"]
+        if upgrade["net"] is not None and pipe.net is not upgrade["net"]:
+            old, pipe.net = (
+                pipe.net,
+                upgrade["net"],
+            )  # between frames: no frame sees half a switch
+            del old
+            import torch
+
+            torch.cuda.empty_cache()
         meas = pipe.measure(images, pts)
         meas["info"].setdefault("timing", {}).update(decode=t_dec, scene=t_scene)
         job = (pipe, meas, got, t0, time.monotonic() < moving["until"])
@@ -626,7 +708,11 @@ def main():  # noqa: C901 - one node, laid out in order
         own thread while the next frame's decode and depth run."""
         if learn_self and moving_now:
             self_map.update(pipe.zones.obstacle_points(meas["points"]))
-        use = self_map if (not learn_self or self_map.frames >= 30) else None
+        use = (
+            self_map
+            if self_map is not None and (not learn_self or self_map.frames >= 30)
+            else None
+        )
         res = pipe.finish(meas, use)
         t_pub = time.monotonic()
         sec, nsec = cdr.stamp(
@@ -782,6 +868,10 @@ def main():  # noqa: C901 - one node, laid out in order
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
+        if upgrade["thread"] is not None and upgrade["thread"].is_alive():
+            # stopped during the engine build: everything is closed, and Python's own shutdown would fail on the
+            # build still running in its thread (exit 1). Its half-built work is cleared on a later start.
+            os._exit(0)
 
 
 if __name__ == "__main__":

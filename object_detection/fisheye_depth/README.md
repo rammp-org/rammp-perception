@@ -71,10 +71,16 @@ A deployment publishes them from `transforms/cameras.yaml` instead.
   turns each into a point cloud.
 - `/fisheye_depth/<camera>/depth/compressed`: each central view's depth, colourised for viewing, and
   `.../view/compressed`, the view it came from (every `views_every`-th frame, 5);
-- `/fisheye_depth/nearest` and `/fisheye_depth/clearance`.
+- `/fisheye_depth/nearest` and `/fisheye_depth/clearance`: the nearest clearance and the 72 sectors', m.
+  **NaN means unknown** (no depth reaches that direction, or none at all): treat it as blocked. A check like
+  `nearest < limit` is false for NaN, so it would read unknown as clear.
 
-Without `self_map`, it learns one while `/base/odom` shows the robot moving, and saves it on exit. A self-map
-is only valid for the calibration it was learned with: learn a new one after the mounts change.
+**Self-map.** The robot's own parts that stick out past the outline (the arm, the footrests) are left out by a
+self-map, `self_map` (`.npz`), learned offline and committed with the robot's config: run the node once with
+`-p learn_self_map:=true` while driving the chair in the open (it learns the points that move with the robot
+while `/base/odom` shows it moving) and it saves `$HOME/fisheye_self_map.npz` on exit. It never learns in normal
+use: a wall that stays beside the chair while it drives would be learned as part of the robot and read as clear.
+A self-map is only valid for the calibration it was learned with: learn a new one after the mounts change.
 
 **Scale from the scene camera.** It subscribes to `scene_depth_topic` (`/scene_camera/depth/image_rect_raw`,
 16-bit mm registered to the colour image, raw like the fisheyes) and `scene_info_topic`, and reads the
@@ -101,7 +107,8 @@ node runs ZipDepth as a TensorRT engine for all of a frame's views in one static
 views on the AGX Orin, against 36 ms in PyTorch FP16 (19 ms for a batch-1 engine run six times). The engine is
 specific to the checkpoint, the TensorRT version, the batch and the view size, and its file name records all
 four. A node that finds none builds it on start: it exports ZipDepth to ONNX (input `image`, RGB 0-1; output
-`depth`) and builds it, ~6 min on the Orin, publishing nothing meanwhile; every later start loads it in seconds.
+`depth`) and builds it, ~6 min on the Orin, in a background thread while PyTorch runs, then switches to it
+between two frames; every later start loads it in seconds. A stop during the build is not held up by it.
 To build it ahead of time:
 
 ```bash

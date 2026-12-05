@@ -2,18 +2,20 @@
 # (relative depth per fisheye) made metric by the scene camera's stereo depth: its floor points scale the views
 # they reach, and the floor's height it measures at start-up scales the others. About 5 Hz on the Orin with the
 # stack running, ~200 ms from capture to published. GPU: ZipDepth on TensorRT, ~13 ms a frame for the six views.
-# The first start exports and builds its engine into the volume (~6 min, publishing nothing meanwhile); later
-# starts reuse it. Without the volume it runs in PyTorch FP16 (~36 ms).
+# The first start builds its engine into the volume (~6 min) in the background, running PyTorch FP16 (~36 ms)
+# meanwhile; later starts reuse it.
 #
 # Needs the robot's config at /config/robot (the manifest mounts config/robots/current there for the nodes that
 # read it), with:
 #   fisheye/calibration.json       the fisheyes' intrinsics and mounts (rammp-suite-software calibration/fisheye)
 #   fisheye/masks/<camera>.png     the robot's own parts in each fisheye (white = keep), for depth
 #   fisheye/bev_masks/<camera>.png the same for the surround view
+#   fisheye/self_map.npz           the robot's own parts, learned offline (README: Self-map)
 #   transforms/world.yaml, curobo/ the chair's boxes (its outline in the surround view and the zones)
+# Without calibration.json the node exits at start.
 # The fisheye mounts come from calibration.json, not TF, so a static_tf started before a new cameras.yaml was
-# pulled doesn't misplace the depth. Without self_map it learns the robot's own parts while /base/odom (the
-# drive base's, not a manifest node's) shows the chair moving, and saves them to $HOME on exit.
+# pulled doesn't misplace the depth. /nearest and /clearance are NaN where nothing is seen: unknown, treat as
+# blocked. /base/odom is the drive base's, not a manifest node's; only learn_self_map uses it.
 # Every topic and parameter: object_detection/fisheye_depth/README.md.
 id: fisheye_depth
 implements: fisheye_depth
@@ -36,6 +38,7 @@ params:
   masks: /config/robot/fisheye/masks
   bev_masks: /config/robot/fisheye/bev_masks
   robot: /config/robot
+  self_map: /config/robot/fisheye/self_map.npz
   engine_cache: /cache/engines
   rate: 5.0
   views: 1
