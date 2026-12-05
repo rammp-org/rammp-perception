@@ -6,10 +6,12 @@ boxes per frame), so a change to core.py can be checked against the live run on 
 
   uv run --with rosbags --with numpy --with scipy --with opencv-python-headless --with pyyaml \
       python object_detection/odom3d/scripts/replay_bag.py <bag> object_detection/odom3d/rammp_odom3d/rammp_odom3d <out>
-      [--params "{table_source: detector}"]
+      [--params "{table_source: detector}"] [--msgs <rammp-interfaces-ros2 checkout>]
 
 <src> is a directory with core.py and node.py (node.py only for its LABEL_KINDS), e.g. this package or an older
 version from `git show <commit>:.../core.py`. The bag needs what scripts/record_bag.sh records (feature/24-odom3d-record-bag).
+--msgs registers the .msg files under a directory (<pkg>/msg/<Name>.msg), for sqlite3 (.db3) bags, which carry no
+message definitions (the feeding engine's bags, /srv/rammp_feeding/runs/bags); an MCAP bag carries its own.
 """
 
 import argparse
@@ -32,6 +34,11 @@ ap.add_argument("src")
 ap.add_argument("out")
 ap.add_argument("--params", default="")
 ap.add_argument("--max-frames", type=int, default=0)
+ap.add_argument(
+    "--msgs",
+    default="",
+    help="directory of <pkg>/msg/*.msg to register (for .db3 bags)",
+)
 a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
 src = os.path.abspath(a.src)
@@ -61,7 +68,24 @@ def mat(tr):
     return M
 
 
-with AnyReader([Path(a.bag)]) as r:
+def typestore():
+    """Humble's types, plus every <pkg>/msg/<Name>.msg under --msgs."""
+    from rosbags.typesys import Stores, get_typestore, get_types_from_msg
+
+    ts = get_typestore(Stores.ROS2_HUMBLE)
+    if a.msgs:
+        types = {}
+        for f in sorted(Path(a.msgs).rglob("msg/*.msg")):
+            types.update(
+                get_types_from_msg(
+                    f.read_text(), f"{f.parent.parent.name}/msg/{f.stem}"
+                )
+            )
+        ts.register(types)
+    return ts
+
+
+with AnyReader([Path(a.bag)], default_typestore=typestore()) as r:
     C = {c.topic: c for c in r.connections}
     # TF: static tree + odom <- base_link over time
     static, odom = {}, []

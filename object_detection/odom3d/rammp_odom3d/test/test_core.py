@@ -185,28 +185,250 @@ def test_ghost_behind_object_is_suppressed(stride):
     assert len(confirmed) == 1
 
 
+DESK = (
+    np.array([1.6, 0.6, 0.0]),
+    np.array([2.4, 1.2, 0.72]),
+)  # a desk with nothing on it, beside the counter
+
+
 def test_table_is_the_counter_under_the_microwave():
-    """Only the surface the microwave stands on is a table: found from depth, not from the detector, which also
-    "sees" a table elsewhere that must never be published."""
-    other = (
-        np.array([1.6, 0.6, 0.0]),
-        np.array([2.4, 1.2, 0.72]),
-    )  # a desk with nothing on it
+    """table_source under_microwave: only the surface the microwave stands on is a table, found from depth, not from
+    the detector, which also "sees" a table elsewhere that is then never published."""
     tr, shown = run(
-        [TABLE, MICROWAVE, other], ["dining table", "microwave", "dining table"]
+        [TABLE, MICROWAVE, DESK],
+        ["dining table", "microwave", "dining table"],
+        params={"table_source": "under_microwave"},
     )
     ids = ids_by_label(shown)
     assert len(ids.get("table", ())) == 1 and len(ids["microwave"]) == 1
     (table,) = [x for x in tr.tracks if x.group == "table"]
     assert table.surface is not None and abs(table.hi[2] - TABLE[1][2]) < 0.03
     # its extent stays on the counter and never reaches the desk beside it
-    assert table.lo[1] > TABLE[0][1] - 0.05 and table.hi[1] < other[0][1]
+    assert table.lo[1] > TABLE[0][1] - 0.05 and table.hi[1] < DESK[0][1]
     assert table.surface["area"] > 0.04
 
 
 def test_no_microwave_no_table():
-    _, shown = run([TABLE], ["dining table"])
+    _, shown = run(
+        [TABLE], ["dining table"], params={"table_source": "under_microwave"}
+    )
     assert "table" not in ids_by_label(shown)
+
+
+def test_counter_and_a_dining_table():
+    """The default: the counter under the microwave (from depth) and the detector's other table, two tables. The
+    detector's table on the counter is the counter, never a third one, even before the counter's surface is found."""
+    tr, shown = run(
+        [TABLE, MICROWAVE, DESK], ["dining table", "microwave", "dining table"]
+    )
+    ids = ids_by_label(shown)
+    assert len(ids.get("table", ())) == 2 and len(ids["microwave"]) == 1
+    tables = [x for x in tr.tracks if x.group == "table" and x.confirmed]
+    (counter,) = [x for x in tables if x.surface is not None]
+    (desk,) = [x for x in tables if x.surface is None]
+    assert abs(counter.hi[2] - TABLE[1][2]) < 0.03 and counter.hi[1] < DESK[0][1]
+    assert (
+        desk.ground is not None
+        and abs(desk.hi[2] - DESK[1][2]) < 0.03
+        and desk.lo[2] == 0.0
+    )
+    assert desk.lo[1] > DESK[0][1] - 0.15
+
+
+def run_dets(scene, make_dets, params=None):
+    """run() for detections that are not one per object: make_dets(objs) -> dets from the rendered objects."""
+    tr = Odom3DTracker(K, W, H, params)
+    shown = []
+    for k, t, yaw in sweep():
+        T = T_odom_cam(yaw)
+        D, objs = render_scene(T, scene)
+        if k % 3 == 0:
+            tr.update(t, T, D, make_dets(objs))
+        shown.append((k, tr.render(t, T, D), objs))
+    return tr, shown
+
+
+def union(objs, idx):
+    """One detection box and mask over several rendered parts (a table: its top and legs)."""
+    parts = [objs[i] for i in idx if objs[i] is not None]
+    if not parts:
+        return None
+    m = np.logical_or.reduce([p[1] for p in parts])
+    ys, xs = np.nonzero(m)
+    return np.array([xs.min(), ys.min(), xs.max(), ys.max()], float), m
+
+
+def test_dining_table_stands_on_the_floor():
+    """A table seen by the detector alone: its mask's depth is the top and four thin legs, which put the old box in
+    mid-air. Grounded, its top is the support surface and its box runs from the floor."""
+    top = (np.array([1.8, -0.5, 0.70]), np.array([2.6, 0.5, 0.74]))
+    legs = [
+        (np.array([x, y, 0.0]), np.array([x + 0.05, y + 0.05, 0.70]))
+        for x in (1.85, 2.5)
+        for y in (-0.45, 0.4)
+    ]
+
+    def dets(objs):
+        u = union(objs, range(5))
+        return (
+            []
+            if u is None
+            else [dict(kind="dining table", score=0.7, box=u[0], mask=u[1])]
+        )
+
+    tr, shown = run_dets([top] + legs, dets)
+    assert len(ids_by_label(shown).get("table", ())) == 1
+    (table,) = [x for x in tr.tracks if x.group == "table"]
+    assert (
+        table.ground is not None
+        and abs(table.hi[2] - 0.74) < 0.03
+        and table.lo[2] == 0.0
+    )
+
+
+DESK_TOP = 0.72
+BOWL = (np.array([1.9, -0.1, DESK_TOP]), np.array([2.05, 0.05, DESK_TOP + 0.07]))
+CUP = (
+    np.array([1.9, 0.07, DESK_TOP]),
+    np.array([1.97, 0.14, DESK_TOP + 0.10]),
+)  # 2 cm beside the bowl
+DESK2 = (np.array([1.6, -0.6, 0.0]), np.array([2.4, 0.6, DESK_TOP]))
+
+
+def test_rim_boxed_again_as_a_cup_is_the_food_container():
+    """The detector boxes the whole bowl and, again, its rim, which it calls a cup too (bag cheese-stab-20261205-175030).
+    One food container at the whole bowl's size, never a cup."""
+
+    def dets(objs):
+        b = objs[1]
+        if b is None:
+            return []
+        box, m = b
+        rim = box.copy()
+        rim[3] = box[1] + 0.5 * (box[3] - box[1])  # the upper half
+        rim[0], rim[2] = (
+            box[0] + 0.15 * (box[2] - box[0]),
+            box[2] - 0.15 * (box[2] - box[0]),
+        )
+        rm = np.zeros_like(m)
+        rm[int(rim[1]) : int(rim[3]) + 1, int(rim[0]) : int(rim[2]) + 1] = True
+        return [
+            dict(kind="bowl", score=0.45, box=box, mask=m),
+            dict(kind="cup", score=0.5, box=rim, mask=rm & m),
+            dict(kind="bowl", score=0.4, box=rim, mask=rm & m),
+        ]
+
+    tr, shown = run_dets([DESK2, BOWL], dets)
+    ids = ids_by_label(shown)
+    assert len(ids.get("food container", ())) == 1 and "drink cup" not in ids
+    (bowl,) = [x for x in tr.tracks if x.group == "small" and x.confirmed]
+    assert np.max(bowl.size[:2]) > 0.1
+
+
+def bowl_and_cup(objs):
+    out = []
+    if objs[1] is not None:
+        out.append(dict(kind="bowl", score=0.5, box=objs[1][0], mask=objs[1][1]))
+    if objs[2] is not None:
+        out.append(dict(kind="cup", score=0.5, box=objs[2][0], mask=objs[2][1]))
+    return out
+
+
+def test_cup_in_a_food_container_is_part_of_it():
+    cup_in = (
+        np.array([1.95, -0.05, DESK_TOP + 0.01]),
+        np.array([2.0, 0.0, DESK_TOP + 0.11]),
+    )
+    _, shown = run_dets([DESK2, BOWL, cup_in], bowl_and_cup)
+    ids = ids_by_label(shown)
+    assert len(ids.get("food container", ())) == 1 and "drink cup" not in ids
+
+
+def test_cup_beside_a_food_container_stays_a_cup():
+    # the drinking demo's cup stands next to the bowl: it keeps its own track and label
+    _, shown = run_dets([DESK2, BOWL, CUP], bowl_and_cup)
+    ids = ids_by_label(shown)
+    assert (
+        len(ids.get("food container", ())) == 1 and len(ids.get("drink cup", ())) == 1
+    )
+
+
+def test_cup_in_front_of_a_food_container_stays_a_cup():
+    """Its image box is inside the bowl's, but it is 8 cm nearer the camera: its own object (review of #32)."""
+    bowl = (np.array([2.0, -0.12, DESK_TOP]), np.array([2.2, 0.08, DESK_TOP + 0.12]))
+    cup = (np.array([1.88, -0.04, DESK_TOP]), np.array([1.92, 0.0, DESK_TOP + 0.06]))
+
+    def dets(objs):
+        out = []
+        if (
+            objs[1] is not None
+        ):  # the bowl's box: the bowl and the cup in front of it, as the detector boxes it
+            b = objs[1][0].copy()
+            if objs[2] is not None:
+                c = objs[2][0]
+                b = np.array(
+                    [min(b[0], c[0]), min(b[1], c[1]), max(b[2], c[2]), max(b[3], c[3])]
+                )
+            out.append(dict(kind="bowl", score=0.5, box=b, mask=objs[1][1]))
+        if objs[2] is not None:
+            out.append(dict(kind="cup", score=0.5, box=objs[2][0], mask=objs[2][1]))
+        return out
+
+    _, shown = run_dets([DESK2, bowl, cup], dets)
+    ids = ids_by_label(shown)
+    assert (
+        len(ids.get("food container", ())) == 1 and len(ids.get("drink cup", ())) == 1
+    )
+
+
+def test_two_cups_close_together_stay_two():
+    a = (np.array([1.9, -0.06, DESK_TOP]), np.array([1.95, -0.01, DESK_TOP + 0.1]))
+    b = (
+        np.array([1.9, 0.01, DESK_TOP]),
+        np.array([1.95, 0.06, DESK_TOP + 0.1]),
+    )  # 7 cm apart, centre to centre
+
+    def dets(objs):
+        return [
+            dict(kind="cup", score=0.5, box=o[0], mask=o[1])
+            for o in objs[1:]
+            if o is not None
+        ]
+
+    _, shown = run_dets([DESK2, a, b], dets)
+    assert len(ids_by_label(shown).get("drink cup", ())) == 2
+
+
+def test_one_false_microwave_detection_keeps_a_confirmed_table():
+    """A microwave box once on the dining table must not delete it: only a confirmed microwave's counter does."""
+    top = (np.array([1.8, -0.5, 0.70]), np.array([2.6, 0.5, 0.74]))
+    ghost = (
+        np.array([2.0, -0.2, 0.74]),
+        np.array([2.3, 0.2, 0.95]),
+    )  # never rendered: a box only
+
+    tr = Odom3DTracker(K, W, H)
+    before = None
+    for k, t, yaw in sweep():
+        T = T_odom_cam(yaw)
+        D, objs = render_scene(T, [top])
+        if k % 3 == 0 and objs[0] is not None:
+            dets = [
+                dict(kind="dining table", score=0.7, box=objs[0][0], mask=objs[0][1])
+            ]
+            if k == 90:  # one microwave detection, on the table
+                before = [x.id for x in tr.tracks if x.group == "table" and x.confirmed]
+                Dg, og = render_scene(T, [top, ghost])
+                if og[1] is not None:
+                    dets.append(
+                        dict(kind="microwave", score=0.9, box=og[1][0], mask=og[1][1])
+                    )
+                    D = Dg
+            tr.update(t, T, D, dets)
+    tables = [x for x in tr.tracks if x.group == "table" and x.confirmed]
+    assert (
+        len(before) == 1 and [x.id for x in tables] == before
+    )  # the same table, never deleted and reborn
 
 
 def test_cut_box_near_a_known_microwave_starts_no_second_one():
