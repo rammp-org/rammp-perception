@@ -309,8 +309,8 @@ object went from 1.0 to 1.4–2.2 on the flatbot bags.
 | `table_top_m`        | `[0.45, 1.15]` | the heights a detector table's top may have, where its surface is looked for  |
 | `table_on_counter_m` | `0.15`         | a detector table touching the counter this close to its height is the counter |
 | `small_contain`      | `0.6`          | a small-object box this much inside a larger one is that object again         |
+| `small_contain_dz_m` | `0.05`         | if also within this depth of it (a cup in front of a bowl stays a cup)        |
 | `small_merge_m`      | `0.10`         | a small track this close to a food container (or half its size) is part of it |
-| `small_contain_dz_m` | `0.05`         | ... and only at the same depth (a cup in front of a bowl is a cup)            |
 | `cut_birth_hits`     | `6`            | detections an object started from a box cut by the image side needs (else 3)  |
 | `support`            | `{}`           | overrides of `rammp_odom3d.support.SUPPORT_DEFAULTS` (grid, sampling, fading) |
 
