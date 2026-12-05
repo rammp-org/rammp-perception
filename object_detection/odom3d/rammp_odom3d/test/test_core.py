@@ -207,3 +207,25 @@ def test_table_is_the_counter_under_the_microwave():
 def test_no_microwave_no_table():
     _, shown = run([TABLE], ["dining table"])
     assert "table" not in ids_by_label(shown)
+
+
+def test_cut_box_near_a_known_microwave_starts_no_second_one():
+    # close up, a box cut by the image side lifts to a biased centre that can miss the track's gate
+    # (bag 2026-12-05_113842: 0.67 m off, a second microwave). It is that microwave seen in part.
+    tr, _ = run([MICROWAVE], ["microwave"], params={"table_source": "detector"})
+    assert [x.id for x in tr.tracks if x.group == "microwave" and x.confirmed] == [1]
+    # where the microwave's biased centre landed: 0.7 m beside it, cut by the image's left side. Without the rule this
+    # is confirmed as microwave 2 (cut_birth_hits)
+    ghost = (MICROWAVE[0] + [0, 0.7, 0], MICROWAVE[1] + [0, 0.7, 0])
+    t0 = 10.0
+    for n in range(30):
+        T = T_odom_cam(-0.7)
+        D, objs = render_scene(T, [ghost])
+        assert objs[0] is not None and objs[0][0][0] == 0  # cut by the left side
+        tr.update(
+            t0 + n / 5,
+            T,
+            D,
+            [dict(kind="microwave", score=0.9, box=objs[0][0], mask=objs[0][1])],
+        )
+    assert sorted(x.id for x in tr.tracks if x.group == "microwave") == [1]

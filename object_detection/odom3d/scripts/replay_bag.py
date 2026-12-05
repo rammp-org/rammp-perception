@@ -9,7 +9,7 @@ boxes per frame), so a change to core.py can be checked against the live run on 
       [--params "{table_source: detector}"]
 
 <src> is a directory with core.py and node.py (node.py only for its LABEL_KINDS), e.g. this package or an older
-version from `git show <commit>:.../core.py`. The bag needs what scripts/record_bag.sh records (feature/odom3d-record-bag).
+version from `git show <commit>:.../core.py`. The bag needs what scripts/record_bag.sh records (feature/24-odom3d-record-bag).
 """
 
 import argparse

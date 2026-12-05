@@ -97,7 +97,7 @@ DEFAULTS = dict(
     table_z_tol_m=0.08,  # the counter's height near the microwave's bottom
     table_thickness_m=0.04,  # drawn box: the top surface and this much below it
     table_min_area_m2=0.04,  # smaller flat patches are noise, not a counter
-    table_period_s=1.0,  # a found table is regrown at most this often (the flood fill is the costly part)
+    table_period_s=1.0,  # a found table is regrown at most this often, a missing one looked for 4x as often
     support={},  # support.SUPPORT_DEFAULTS overrides
 )
 
@@ -219,9 +219,8 @@ class Odom3DTracker:
                 self.p[k] = v
         self.tracks: list[Track] = []
         self.next_id = 1
-        self._table_t: dict[
-            int, float
-        ] = {}  # microwave id -> when its table was last regrown
+        # microwave id -> when its table was last looked for
+        self._table_t: dict[int, float] = {}
         self.support = (
             SupportGrid(self.K, self.p["support"])
             if self.p["table_source"] == "under_microwave"
@@ -542,8 +541,11 @@ class Odom3DTracker:
                 x.surface is not None and x.surface["microwave"] == mw.id
                 for x in self.tracks
             )
-            if has and t - self._table_t.get(mw.id, -1e9) < p["table_period_s"]:
-                continue  # until it has a table, every update looks for one
+            # regrow a found table every table_period_s; look for a missing one 4x as often, so it shows up soon
+            # without a microwave on no counter (an oven taken for one) costing a search every update
+            wait = p["table_period_s"] / (1 if has else 4)
+            if t - self._table_t.get(mw.id, -1e9) < wait:
+                continue
             self._table_t[mw.id] = t
             if mw.lo is None:
                 continue
