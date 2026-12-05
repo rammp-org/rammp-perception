@@ -62,8 +62,8 @@ def sweep(n=150, amp=0.9):
         yield k, k / 15.0, amp * np.sin(2 * np.pi * k / 90)
 
 
-def run(scene, kinds, stride=3, drop=(), flip=None, score=0.7):
-    tr = Odom3DTracker(K, W, H)
+def run(scene, kinds, stride=3, drop=(), flip=None, score=0.7, params=None):
+    tr = Odom3DTracker(K, W, H, params)
     shown = []
     for k, t, yaw in sweep():
         T = T_odom_cam(yaw)
@@ -123,7 +123,13 @@ def test_label_flips_do_not_change_id():
         return ("cup" if (k // 3) % 2 else "bowl") if kind == "bowl" else kind
 
     cup = (np.array([1.9, -0.1, 0.75]), np.array([1.98, -0.02, 0.85]))
-    _, shown = run([TABLE, cup], ["dining table", "bowl"], flip=flip)
+    # the detector's tables (table_source "detector"): here the test is about label flips, not where tables come from
+    _, shown = run(
+        [TABLE, cup],
+        ["dining table", "bowl"],
+        flip=flip,
+        params={"table_source": "detector"},
+    )
     ids = ids_by_label(shown)
     small = ids.get("food container", set()) | ids.get("drink cup", set())
     assert len(small) == 1 and len(ids["table"]) == 1
@@ -177,3 +183,49 @@ def test_ghost_behind_object_is_suppressed(stride):
             tr.update(t, T, D, dets)
     confirmed = [x for x in tr.tracks if x.confirmed]
     assert len(confirmed) == 1
+
+
+def test_table_is_the_counter_under_the_microwave():
+    """Only the surface the microwave stands on is a table: found from depth, not from the detector, which also
+    "sees" a table elsewhere that must never be published."""
+    other = (
+        np.array([1.6, 0.6, 0.0]),
+        np.array([2.4, 1.2, 0.72]),
+    )  # a desk with nothing on it
+    tr, shown = run(
+        [TABLE, MICROWAVE, other], ["dining table", "microwave", "dining table"]
+    )
+    ids = ids_by_label(shown)
+    assert len(ids.get("table", ())) == 1 and len(ids["microwave"]) == 1
+    (table,) = [x for x in tr.tracks if x.group == "table"]
+    assert table.surface is not None and abs(table.hi[2] - TABLE[1][2]) < 0.03
+    # its extent stays on the counter and never reaches the desk beside it
+    assert table.lo[1] > TABLE[0][1] - 0.05 and table.hi[1] < other[0][1]
+    assert table.surface["area"] > 0.04
+
+
+def test_no_microwave_no_table():
+    _, shown = run([TABLE], ["dining table"])
+    assert "table" not in ids_by_label(shown)
+
+
+def test_cut_box_near_a_known_microwave_starts_no_second_one():
+    # close up, a box cut by the image side lifts to a biased centre that can miss the track's gate
+    # (bag 2026-12-05_113842: 0.67 m off, a second microwave). It is that microwave seen in part.
+    tr, _ = run([MICROWAVE], ["microwave"], params={"table_source": "detector"})
+    assert [x.id for x in tr.tracks if x.group == "microwave" and x.confirmed] == [1]
+    # where the microwave's biased centre landed: 0.7 m beside it, cut by the image's left side. Without the rule this
+    # is confirmed as microwave 2 (cut_birth_hits)
+    ghost = (MICROWAVE[0] + [0, 0.7, 0], MICROWAVE[1] + [0, 0.7, 0])
+    t0 = 10.0
+    for n in range(30):
+        T = T_odom_cam(-0.7)
+        D, objs = render_scene(T, [ghost])
+        assert objs[0] is not None and objs[0][0][0] == 0  # cut by the left side
+        tr.update(
+            t0 + n / 5,
+            T,
+            D,
+            [dict(kind="microwave", score=0.9, box=objs[0][0], mask=objs[0][1])],
+        )
+    assert sorted(x.id for x in tr.tracks if x.group == "microwave") == [1]

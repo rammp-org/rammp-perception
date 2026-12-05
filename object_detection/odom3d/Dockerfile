@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
-# odom3d world-anchored object tracker (rammp_odom3d). CPU only (numpy/scipy, ~4 ms per detection frame and
-# <1 ms per camera frame on a desktop core), so it needs no GPU runtime. Build from the repo root:
+# odom3d world-anchored object tracker (rammp_odom3d). CPU only (numpy/scipy: per detection frame ~4 ms on a desktop
+# core, 13-20 ms median and ~31 ms p95 on the Jetson Orin with the stack running; <1 ms per camera frame), so it needs
+# no GPU runtime. Build from the repo root:
 #   docker build -f object_detection/odom3d/Dockerfile .
 
 # rammp_perception_interfaces: rammp-interfaces-ros2 at INTERFACES_REF, unless a checkout was staged into
