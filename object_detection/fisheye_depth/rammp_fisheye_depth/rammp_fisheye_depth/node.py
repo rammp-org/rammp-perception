@@ -8,6 +8,10 @@ Publishes, all in base_link:
   /fisheye_depth/obstacles                sensor_msgs/PointCloud2: the obstacle points the zones come from
   /fisheye_depth/<camera>/depth/compressed  the central view's depth (turbo: red near, blue 6 m+, black unknown)
   /fisheye_depth/<camera>/view/compressed   the upright pinhole view it came from
+  /fisheye_depth/<camera>/depth/image     sensor_msgs/Image 16UC1: the central view's metric depth, mm (0 =
+                                          unknown), every frame (publish_depth), in frame <camera>_depth_view
+  /fisheye_depth/<camera>/depth/camera_info  its pinhole intrinsics (no distortion); <camera>_depth_view (an
+                                          upright view at the fisheye's centre) is on /tf_static
   /fisheye_depth/nearest                  std_msgs/Float32: the nearest clearance, m
   /fisheye_depth/clearance                std_msgs/Float32MultiArray: clearance per sector (sectors about the
                                           outline centre, from -pi, counter-clockwise)
@@ -35,6 +39,7 @@ depth (scene_depth_topic "", or none arriving) the reference is the floor fit of
 view, as before.
 """
 
+import array
 import collections
 import os
 import threading
@@ -132,6 +137,7 @@ def main():  # noqa: C901 - one node, laid out in order
             "image_topic": "/{name}/image_raw/compressed",
             "odom_topic": "/base/odom",
             "publish_views": True,
+            "publish_depth": True,
             "nominal": 1.0,
             "half": 3.0,
             "res": 0.01,
@@ -327,6 +333,78 @@ def main():  # noqa: C901 - one node, laid out in order
         )
         for c in CAMERAS
     }
+    from sensor_msgs.msg import CameraInfo as CameraInfoMsg
+    from sensor_msgs.msg import Image as ImageMsg
+
+    pub_dimg = {
+        c: node.create_publisher(ImageMsg, f"/fisheye_depth/{c}/depth/image", 2)
+        for c in CAMERAS
+    }
+    pub_dinfo = {
+        c: node.create_publisher(
+            CameraInfoMsg, f"/fisheye_depth/{c}/depth/camera_info", 2
+        )
+        for c in CAMERAS
+    }
+    static_tf = {"sent": False}
+
+    def send_view_frames(pipe):
+        """base_frame -> <camera>_depth_view (the central view's optical frame) on /tf_static, once."""
+        from geometry_msgs.msg import TransformStamped
+        from tf2_ros import StaticTransformBroadcaster
+
+        from .mounts_node import quat_xyzw
+
+        static_tf["broadcaster"] = StaticTransformBroadcaster(node)
+        out = []
+        for v in pipe.central_views().values():
+            T = v.base_from_view
+            m = TransformStamped()
+            m.header.stamp = node.get_clock().now().to_msg()
+            m.header.frame_id, m.child_frame_id = (
+                p["base_frame"],
+                f"{v.camera}_depth_view",
+            )
+            (
+                m.transform.translation.x,
+                m.transform.translation.y,
+                m.transform.translation.z,
+            ) = (float(x) for x in T[:3, 3])
+            q = quat_xyzw(T[:3, :3])
+            r = m.transform.rotation
+            r.x, r.y, r.z, r.w = (float(x) for x in q)
+            out.append(m)
+        static_tf["broadcaster"].sendTransform(out)
+        static_tf["sent"] = True
+
+    def depth_msgs(stamp, v, z):
+        """The view's metric depth (m, nan/inf unknown) as a 16UC1 Image in mm and its CameraInfo."""
+        mm = np.nan_to_num(z * 1000.0, nan=0.0, posinf=0.0, neginf=0.0)
+        mm = np.clip(mm, 0, 65535).astype(np.uint16)
+        frame = f"{v.camera}_depth_view"
+        img = ImageMsg(
+            header=Header(stamp=stamp, frame_id=frame),
+            height=v.height,
+            width=v.width,
+            encoding="16UC1",
+            is_bigendian=0,
+            step=2 * v.width,
+            # array('B'): rclpy keeps it as is; bytes or a list it checks element by element (~4 ms an image)
+            data=array.array("B", mm.tobytes()),
+        )
+        K = v.K
+        info = CameraInfoMsg(
+            header=Header(stamp=stamp, frame_id=frame),
+            height=v.height,
+            width=v.width,
+            distortion_model="plumb_bob",
+            d=[0.0] * 5,
+            k=K.ravel().tolist(),
+            r=np.eye(3).ravel().tolist(),
+            p=np.c_[K, np.zeros(3)].ravel().tolist(),
+        )
+        return img, info
+
     pub_vw = {
         c: node.create_publisher(
             CompressedImage, f"/fisheye_depth/{c}/view/compressed", 2
@@ -523,6 +601,17 @@ def main():  # noqa: C901 - one node, laid out in order
         tm["pub_zone+cloud"] = t_b - t_a
         pub_near.publish(Float32(data=float(res["clearance"].min())))
         pub_clear.publish(Float32MultiArray(data=[float(x) for x in res["clearance"]]))
+        if p["publish_depth"]:
+            if not static_tf["sent"]:
+                send_view_frames(pipe)
+            for v in pipe.central_views().values():
+                z = meas["depth"].get(v.name)
+                if z is not None and v.camera in pub_dimg:
+                    img, info = depth_msgs(header.stamp, v, z)
+                    pub_dimg[v.camera].publish(img)
+                    pub_dinfo[v.camera].publish(info)
+        t_c = time.monotonic()
+        tm["pub_depth"] = t_c - t_b
         if p["publish_views"]:
             # each camera's central view (its depth, and the upright image it came from) every views_every
             # frames, the cameras staggered so no one frame encodes them all
@@ -536,7 +625,7 @@ def main():  # noqa: C901 - one node, laid out in order
                     if m:
                         pub_vw[v.camera].publish(m)
         now = time.monotonic()
-        tm["pub_views"] = now - t_b
+        tm["pub_views"] = now - t_c
         state["t"].append(now)  # finish times: the frame rate
         stages = state.setdefault("stages", {})
         for k, v in meas["info"].get("timing", {}).items():

@@ -3,13 +3,15 @@
 #
 #   scripts/record_ui_bag.sh [out dir] [--duration S] [--no-depth] [--raw-color] [--no-tf-check] [--topic T ...]
 #
-# Recorded (about 30 MB/s, ~1.8 GB a minute):
+# Recorded (about 36 MB/s, ~2.2 GB a minute):
 #   fisheyes     the six /fisheye_*/image_raw/compressed (30 fps) and their camera_info
 #   scene        /scene_camera/color/image_raw/compressed, /scene_camera/depth/image_rect_raw (16-bit mm,
 #                registered to the colour image), both camera_info (15 fps); --raw-color adds the
 #                uncompressed colour (+12 MB/s)
-#   depth        the fisheye depth node's outputs: /fisheye_depth/surround/compressed, zone, obstacles,
-#                nearest, clearance, and each camera's depth and view image (--no-depth: without them)
+#   depth        the fisheye depth node's outputs: each fisheye's metric depth (/fisheye_depth/<camera>/
+#                depth/image, 16-bit mm, and its camera_info, every frame; the view's frame is on /tf_static),
+#                the surround view, zone, obstacles, nearest, clearance, and each camera's colourised depth
+#                and view image (--no-depth: without them)
 #   calibration  /tf_static (every camera's mount), /tf, /base/odom, /joint_states
 #
 # Bag: <out dir, default ~/bags/ui>/<YYYY-MM-DD_HHMMSS>/, MCAP. Before recording it listens 5 s and stops on
@@ -57,14 +59,17 @@ topics+=(/scene_camera/color/image_raw/compressed /scene_camera/color/camera_inf
 if [ "$depth" = 1 ]; then
 	topics+=(/fisheye_depth/surround/compressed /fisheye_depth/zone /fisheye_depth/obstacles
 		/fisheye_depth/nearest /fisheye_depth/clearance)
-	for c in "${cams[@]}"; do topics+=("/fisheye_depth/$c/depth/compressed" "/fisheye_depth/$c/view/compressed"); done
+	for c in "${cams[@]}"; do
+		topics+=("/fisheye_depth/$c/depth/image" "/fisheye_depth/$c/depth/camera_info"
+			"/fisheye_depth/$c/depth/compressed" "/fisheye_depth/$c/view/compressed")
+	done
 fi
 topics+=(/tf /tf_static /base/odom /joint_states)
 topics+=(${extra[@]+"${extra[@]}"})
 
 # ---- the 5 s check
 mkdir -p "$out"
-need_gb=$(((${duration/#0/600} * 32 + 1023) / 1024 + 5))
+need_gb=$(((${duration/#0/600} * 38 + 1023) / 1024 + 5))
 free_gb=$(df -BG --output=avail "$out" | tail -1 | tr -dc 0-9)
 echo "== checking topics for 5 s (disk: $free_gb GB free, ~$need_gb GB needed)"
 # python3 -s: skip ~/.local site-packages (numpy 2 / OpenCV builds there clash with ROS 2 Humble's)
@@ -81,6 +86,8 @@ watch["/scene_camera/color/image_raw/compressed"] = (CompressedImage, 5.0)
 watch["/scene_camera/depth/image_rect_raw"] = (Image, 5.0)
 if os.environ["DEPTH"] == "1":
     watch["/fisheye_depth/nearest"] = (Float32, 1.0)
+    for c in cams:
+        watch[f"/fisheye_depth/{c}/depth/image"] = (Image, 1.0)
 rclpy.init()
 node = rclpy.create_node("ui_bag_check")
 count = {t: 0 for t in watch}
