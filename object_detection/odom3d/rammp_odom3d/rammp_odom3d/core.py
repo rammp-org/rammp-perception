@@ -104,7 +104,6 @@ DEFAULTS = dict(
     # again and called a cup too, became the container track at 8 cm, and the whole bowl a new container every few s)
     small_contain=0.6,
     small_merge_m=0.10,  # small tracks closer than this (or half their size) in the floor plane are one object
-    container_vote_frac=0.3,  # a small track with this share of food-container votes is a food container
     # tables: "both" (the counter under a confirmed microwave, from depth, and the detector's other tables, grounded),
     # "under_microwave" (the counter only) or "detector" (the detector's tables only, ungrounded)
     table_source="both",
@@ -869,6 +868,9 @@ class Odom3DTracker:
                     )  # the older id survives
                     for k, v in rm.hist.items():
                         keep.hist[k] = keep.hist.get(k, 0) + v
+                    if "food container" in (keep.label_shown, rm.label_shown):
+                        # a cup on a food container is the container: it stays one unless cups clearly outvote it
+                        keep.label_shown = "food container"
                     keep.p_exist = max(keep.p_exist, rm.p_exist)
                     keep.lo, keep.hi = (
                         np.minimum(keep.lo, rm.lo),
@@ -902,17 +904,6 @@ class Odom3DTracker:
     def label(self, tr):
         if tr.group in GROUP_LABEL:
             return GROUP_LABEL[tr.group]
-        total = sum(tr.hist.values())
-        if (
-            tr.group == "small"
-            and total > 0
-            and tr.hist.get("food container", 0.0)
-            >= self.p["container_vote_frac"] * total
-        ):
-            tr.label_shown = (
-                "food container"  # the main object: a cup seen on it is the container
-            )
-            return tr.label_shown
         best = max(tr.hist, key=tr.hist.get)
         if tr.label_shown is None or (
             best != tr.label_shown

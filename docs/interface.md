@@ -233,7 +233,7 @@ while the chair turns, and the detector's latency is made up for.
 twice, the whole bowl and its rim, and calls the rim a cup too. A small-object box at least 60% inside a larger one
 (`small_contain`) is that object again: the larger box is kept, and it is a food container if either box says so. A
 cup track within 10 cm (`small_merge_m`) of a food container in the floor plane, or with a touching footprint, is
-merged into it, and a small track with 30% food-container votes (`container_vote_frac`) is a food container. A cup
+merged into it and stays a food container unless cups clearly outvote it. A cup
 standing apart from the bowl keeps its own track and label.
 
 ### Wiring
@@ -299,20 +299,19 @@ object went from 1.0 to 1.4–2.2 on the flatbot bags.
 
 `tracker_params` keys added for tables, small objects and cut-off objects (see `core.DEFAULTS` for the rest):
 
-| Key                   | Default        | Meaning                                                                       |
-| --------------------- | -------------- | ----------------------------------------------------------------------------- |
-| `table_source`        | `both`         | `both` (counter + other tables, grounded), `under_microwave` or `detector`    |
-| `table_margin_m`      | `0.30`         | how far around the microwave's footprint its counter is looked for            |
-| `table_z_tol_m`       | `0.08`         | the counter's height within this of the microwave's bottom                    |
-| `table_min_area_m2`   | `0.04`         | smaller flat patches are not a table                                          |
-| `table_period_s`      | `1.0`          | a found table is regrown this often, a missing one looked for 4x as often     |
-| `table_top_m`         | `[0.45, 1.15]` | the heights a detector table's top may have, where its surface is looked for  |
-| `table_on_counter_m`  | `0.15`         | a detector table touching the counter this close to its height is the counter |
-| `small_contain`       | `0.6`          | a small-object box this much inside a larger one is that object again         |
-| `small_merge_m`       | `0.10`         | small tracks this close in the floor plane (or half their size) are one       |
-| `container_vote_frac` | `0.3`          | a small track with this share of food-container votes is a food container     |
-| `cut_birth_hits`      | `6`            | detections an object started from a box cut by the image side needs (else 3)  |
-| `support`             | `{}`           | overrides of `rammp_odom3d.support.SUPPORT_DEFAULTS` (grid, sampling, fading) |
+| Key                  | Default        | Meaning                                                                       |
+| -------------------- | -------------- | ----------------------------------------------------------------------------- |
+| `table_source`       | `both`         | `both` (counter + other tables, grounded), `under_microwave` or `detector`    |
+| `table_margin_m`     | `0.30`         | how far around the microwave's footprint its counter is looked for            |
+| `table_z_tol_m`      | `0.08`         | the counter's height within this of the microwave's bottom                    |
+| `table_min_area_m2`  | `0.04`         | smaller flat patches are not a table                                          |
+| `table_period_s`     | `1.0`          | a found table is regrown this often, a missing one looked for 4x as often     |
+| `table_top_m`        | `[0.45, 1.15]` | the heights a detector table's top may have, where its surface is looked for  |
+| `table_on_counter_m` | `0.15`         | a detector table touching the counter this close to its height is the counter |
+| `small_contain`      | `0.6`          | a small-object box this much inside a larger one is that object again         |
+| `small_merge_m`      | `0.10`         | small tracks this close in the floor plane (or half their size) are one       |
+| `cut_birth_hits`     | `6`            | detections an object started from a box cut by the image side needs (else 3)  |
+| `support`            | `{}`           | overrides of `rammp_odom3d.support.SUPPORT_DEFAULTS` (grid, sampling, fading) |
 
 Measured on the flatbot bags (2026-11-10, two runs of about 50 s, RF-DETR-Seg S at 5 Hz): 1 id per object and 0 id
 switches, against 11–12 ids per object and 127–131 switches for the segmenter's ByteTrack, and boxes that overlap
