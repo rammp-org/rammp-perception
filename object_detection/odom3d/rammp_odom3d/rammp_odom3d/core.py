@@ -32,7 +32,7 @@ track on a container track is merged into the container.
 from __future__ import annotations
 
 import numpy as np
-from scipy.ndimage import binary_erosion
+from scipy.ndimage import binary_dilation, binary_erosion
 from scipy.optimize import linear_sum_assignment
 
 from .support import SupportGrid
@@ -128,6 +128,18 @@ DEFAULTS = dict(
         1.15,
     ),  # odom z a detector table's top may have; its surface is looked for in this range
     table_on_counter_m=0.15,  # a detector table this close to a counter's height and touching it is that counter
+    # table_clear(): which part of each table's top is clear, per depth frame. A depth point is on the top within a
+    # tolerance that grows with range (the scene camera's depth on a bare table bands -3..+3 cm at 1 m, seen from the
+    # chair: a fixed 1.5 cm called 12 % of an empty table an obstacle); an obstacle is a detected object, a tracked
+    # object's box, or a point clearly taller than that noise
+    clear_tol_m=0.012,  # on-the-top tolerance near the camera ...
+    clear_tol_growth=0.1,  # ... plus this times (range - clear_tol_from_m)^2
+    clear_tol_from_m=0.6,
+    clear_tol_max_m=0.05,  # ... at most (farther, the legs and the floor under a table would pass)
+    clear_min_up=0.8,  # a top point faces up: |normal z| (from the depth) at least this (~37 deg); not a wall's foot
+    clear_obstacle_m=0.04,  # a point this far above the top (or 1.5x the tolerance) is something on it
+    clear_margin_m=0.02,  # clear = at least this far from any obstacle (consumers add their own footprint)
+    clear_cell_m=0.01,
     support={},  # support.SUPPORT_DEFAULTS overrides
 )
 
@@ -1128,6 +1140,172 @@ class Odom3DTracker:
         ):
             tr.label_shown = best  # hysteresis: a new label must clearly win
         return tr.label_shown
+
+    # ------------------------------------------------------------ the tables' clear part
+    def table_clear(self, T_odom_cam, depth_mm, dets=()):
+        """Which part of each confirmed table's top is clear, in this depth frame: a list of dict(tid, top, clear,
+        pos_odom, size) with `top` and `clear` HxW bool masks (clear is part of top). `top`: depth points on the top
+        (inside its footprint, within the range-dependent tolerance of its height); `clear`: those at least
+        clear_margin_m from anything on it -- a detection's mask (dets as for update()), a tracked object's box, or a
+        point clearly taller than the depth noise. Pixels without depth are in neither. Pure: changes no track."""
+        p = self.p
+        if depth_mm is None:
+            return []
+        tables = [
+            tr
+            for tr in self.tracks
+            if tr.group == "table" and tr.confirmed and tr.lo is not None
+        ]
+        if not tables:
+            return []
+        T_oc = np.asarray(T_odom_cam, dtype=np.float64)
+        H, W = depth_mm.shape
+        v, u = np.mgrid[0:H, 0:W]
+        z = depth_mm.astype(np.float64) / 1000.0
+        ok = (z > 0.2) & (z < p["max_range_m"])
+        Pc = np.stack(
+            [
+                (u - self.K[0, 2]) * z / self.K[0, 0],
+                (v - self.K[1, 2]) * z / self.K[1, 1],
+                z,
+            ],
+            -1,
+        )
+        P = Pc @ T_oc[:3, :3].T + T_oc[:3, 3]
+        # the pixels of detections of what stands on a table (small objects, a microwave), at a score that could
+        # start a track: a weak detection's mask can cover half the image (a 0.10 "refrigerator" over the whole
+        # counter, bag 2026-12-04_175006). A fridge beside a table shows through its depth and its track's box.
+        det_px = np.zeros((H, W), bool)
+        for d in dets:
+            g = GROUP.get(d["kind"])
+            if g not in ("small", "microwave") or d["score"] < p["birth_score"][g]:
+                continue
+            m = d.get("mask")
+            m = m() if callable(m) else m
+            if m is not None:
+                det_px |= m
+        objs = [
+            x
+            for x in self.tracks
+            if x.group != "table" and x.p_exist > 0 and x.lo is not None
+        ]
+        res, margin = p["clear_cell_m"], p["clear_margin_m"]
+        out = []
+        for tr in tables:
+            top_z = float(tr.hi[2])
+            lo = tr.lo[:2] - margin - res
+            shape = tuple(
+                np.ceil((tr.hi[:2] + margin + res - lo) / res).astype(int) + 1
+            )
+            hi = lo + np.array(shape) * res
+            # the pixels over the table's footprint (plus the margin), and the image window round them: the work below
+            # runs on that window only
+            near = (
+                ok
+                & (P[..., 0] > lo[0])
+                & (P[..., 1] > lo[1])
+                & (P[..., 0] < hi[0])
+                & (P[..., 1] < hi[1])
+            )
+            near &= np.abs(P[..., 2] - top_z) < 1.5
+            if not near.any():
+                continue
+            ys, xs = np.nonzero(near.any(1))[0], np.nonzero(near.any(0))[0]
+            r0, r1, c0, c1 = (
+                max(ys[0] - 2, 0),
+                min(ys[-1] + 3, H),
+                max(xs[0] - 2, 0),
+                min(xs[-1] + 3, W),
+            )
+            w = (slice(r0, r1), slice(c0, c1))
+            Pw, okw, nearw, detw = P[w], ok[w], near[w], det_px[w]
+            rng = np.linalg.norm(Pc[w], axis=-1)
+            tol = (
+                p["clear_tol_m"]
+                + p["clear_tol_growth"]
+                * np.clip(rng - p["clear_tol_from_m"], 0, None) ** 2
+            )
+            tol = np.minimum(tol, p["clear_tol_max_m"])
+            h = Pw[..., 2] - top_z
+            cand = (
+                nearw & (np.abs(h) < tol) & ~detw
+            )  # a detected object's base is the object, not the top
+            cand[cand] = self._footprint(tr, Pw[..., 0][cand], Pw[..., 1][cand])
+            top = cand & self._facing_up(Pw, okw, cand)
+            if not top.any():
+                continue
+            tall = np.maximum(p["clear_obstacle_m"], 1.5 * tol)
+            obst_px = nearw & (((h > tall) & (h < 1.5)) | (detw & (h > -tol)))
+            g = np.zeros(shape, bool)
+            ij = np.clip(
+                np.floor((Pw[obst_px][:, :2] - lo) / res).astype(int),
+                0,
+                np.array(shape) - 1,
+            )
+            g[ij[:, 0], ij[:, 1]] = True
+            for o in objs:  # tracked objects standing on the top, also where this frame does not see them
+                if o.lo[2] > top_z + 0.3 or o.hi[2] < top_z - 0.02:
+                    continue
+                a = np.clip(
+                    np.floor((o.lo[:2] - lo) / res).astype(int), 0, np.array(shape) - 1
+                )
+                b = np.clip(
+                    np.ceil((o.hi[:2] - lo) / res).astype(int), 0, np.array(shape) - 1
+                )
+                g[a[0] : b[0] + 1, a[1] : b[1] + 1] = True
+            r = int(np.ceil(margin / res))
+            if r > 0 and g.any():
+                yy, xx = np.mgrid[-r : r + 1, -r : r + 1]
+                g = binary_dilation(g, yy * yy + xx * xx <= r * r)
+            ij = np.clip(
+                np.floor((Pw[top][:, :2] - lo) / res).astype(int),
+                0,
+                np.array(shape) - 1,
+            )
+            clear_w = np.zeros(top.shape, bool)
+            clear_w[top] = ~g[ij[:, 0], ij[:, 1]]
+            top_f, clear_f = np.zeros((H, W), bool), np.zeros((H, W), bool)
+            top_f[w], clear_f[w] = top, clear_w
+            out.append(
+                dict(
+                    tid=tr.id,
+                    top=top_f,
+                    clear=clear_f,
+                    pos_odom=tr.c.copy(),
+                    size=tr.size.copy(),
+                )
+            )
+        return out
+
+    def _facing_up(self, P, ok, where):
+        """Of the pixels `where`, those whose surface faces up: the normal from the neighbours 2 px away (central
+        differences, odom) within acos(clear_min_up) of vertical. Border pixels are not."""
+        H, W = where.shape
+        out = np.zeros((H, W), bool)
+        if H < 5 or W < 5:
+            return out
+        dx = P[2:-2, 4:] - P[2:-2, :-4]
+        dy = P[4:, 2:-2] - P[:-4, 2:-2]
+        n = np.cross(dx, dy)
+        nn = np.linalg.norm(n, axis=-1)
+        good = ok[2:-2, 4:] & ok[2:-2, :-4] & ok[4:, 2:-2] & ok[:-4, 2:-2] & (nn > 0)
+        out[2:-2, 2:-2] = good & (
+            np.abs(n[..., 2]) >= self.p["clear_min_up"] * np.maximum(nn, 1e-12)
+        )
+        return out & where
+
+    def _footprint(self, tr, x, y):
+        """Inside a table's footprint: a counter's surface cells, a detector table's box."""
+        if tr.surface is not None:
+            res = self.support.p["res"]
+            cells = np.floor(tr.surface["cells"] / res).astype(np.int64)
+            key = lambda i, j: i * (1 << 32) + j  # noqa: E731
+            have = np.unique(key(cells[:, 0], cells[:, 1]))
+            k = key(
+                np.floor(x / res).astype(np.int64), np.floor(y / res).astype(np.int64)
+            )
+            return np.isin(k, have)
+        return (x >= tr.lo[0]) & (x <= tr.hi[0]) & (y >= tr.lo[1]) & (y <= tr.hi[1])
 
     # ------------------------------------------------------------ output
     def render(self, t, T_odom_cam, depth_mm=None, include_out_of_view=False):
