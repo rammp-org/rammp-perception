@@ -865,11 +865,13 @@ class Odom3DTracker:
         )
 
     def _on_fridge(self, c):
-        """Is a 3D point inside a live fridge track's box (5 cm margin, in 3D: not on top of it)?"""
+        """Is a 3D point inside a confirmed, live fridge track's box (5 cm margin, in 3D: not on top of it)? An
+        unconfirmed fridge track (one false detection) never drops a microwave's detections."""
         if c is None:
             return False
         return any(
             tr.group == "fridge"
+            and tr.confirmed
             and tr.p_exist > 0
             and tr.lo is not None
             and _inside3d(c, tr.lo, tr.hi)

@@ -235,8 +235,9 @@ def test_counter_and_a_dining_table():
     assert desk.lo[1] > DESK[0][1] - 0.15
 
 
-def run_dets(scene, make_dets, params=None):
-    """run() for detections that are not one per object: make_dets(objs) -> dets from the rendered objects."""
+def run_dets(scene, make_dets, params=None, after=None):
+    """run() for detections that are not one per object: make_dets(objs) -> dets from the rendered objects.
+    after(tr): called after every update (to check what the tracker holds then, not only at the end)."""
     tr = Odom3DTracker(K, W, H, params)
     shown = []
     for k, t, yaw in sweep():
@@ -244,6 +245,8 @@ def run_dets(scene, make_dets, params=None):
         D, objs = render_scene(T, scene)
         if k % 3 == 0:
             tr.update(t, T, D, make_dets(objs))
+            if after is not None:
+                after(tr)
         shown.append((k, tr.render(t, T, D), objs))
     return tr, shown
 
@@ -562,13 +565,69 @@ def test_a_fridge_also_called_a_microwave_is_one_fridge():
             dict(kind="microwave", score=0.6, box=box, mask=m),
         ]
 
-    _, shown = run_dets([fridge], dets)
+    def no_microwave(tr):
+        # after every update, not only at the end: _merge would remove a confirmed microwave track later anyway, so
+        # only this shows the same-frame filter (_fridge_wins) never lets one start
+        assert not [x for x in tr.tracks if x.group == "microwave"]
+
+    _, shown = run_dets([fridge], dets, after=no_microwave)
     ids = ids_by_label(shown)
     assert (
         len(ids.get("fridge", ())) == 1
         and "microwave" not in ids
         and "table" not in ids
     )
+
+
+def test_a_microwave_detection_on_a_confirmed_fridge_starts_no_track():
+    """Once the fridge is confirmed, frames that call it only a microwave (no fridge box in that frame, so
+    _fridge_wins cannot see it) are dropped by _on_fridge: no microwave track, even an unconfirmed one, after any
+    update."""
+    fridge = BENCH_FRIDGE
+    k = [0]
+
+    def dets(objs):
+        k[0] += 1
+        if objs[0] is None:
+            return []
+        kind = "refrigerator" if k[0] <= 20 else "microwave"
+        return [dict(kind=kind, score=0.7, box=objs[0][0], mask=objs[0][1])]
+
+    def check(tr):
+        if k[0] > 20:
+            assert [x.group for x in tr.tracks if x.confirmed] == ["fridge"]
+            assert not [x for x in tr.tracks if x.group == "microwave"]
+
+    run_dets([fridge], dets, after=check)
+
+
+def test_an_unconfirmed_fridge_track_drops_no_microwave_detection():
+    """One false fridge detection over a real microwave starts an unconfirmed fridge track there; the microwave's
+    detections still reach its track (only a confirmed fridge wins)."""
+    tr, _ = run([MICROWAVE], ["microwave"])
+    (mw,) = [x for x in tr.tracks if x.group == "microwave" and x.confirmed]
+    import copy
+
+    false_fridge = copy.copy(mw)
+    false_fridge.id, tr.next_id = tr.next_id, tr.next_id + 1
+    false_fridge.group, false_fridge.hist = "fridge", {}
+    false_fridge.confirmed, false_fridge.p_exist, false_fridge.hits = False, 0.5, 1
+    t0 = 20.0
+    false_fridge.first_t = false_fridge.last_hit_t = t0
+    false_fridge.lo, false_fridge.hi = mw.lo - 0.1, mw.hi + 0.1
+    tr.tracks.append(false_fridge)
+    hits = mw.hits
+    T = T_odom_cam(0.0)
+    D, objs = render_scene(T, [MICROWAVE])
+    for n in range(3):  # within birth_window_s, so the false track is still there
+        tr.update(
+            t0 + n / 5,
+            T,
+            D,
+            [dict(kind="microwave", score=0.7, box=objs[0][0], mask=objs[0][1])],
+        )
+        assert false_fridge in tr.tracks and not false_fridge.confirmed
+    assert mw.hits == hits + 3
 
 
 def test_a_microwave_track_on_a_fridge_is_dropped():

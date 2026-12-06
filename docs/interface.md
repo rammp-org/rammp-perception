@@ -214,7 +214,7 @@ while the chair turns, and the detector's latency is made up for.
 
 **A fridge wins over a microwave.** The detector sometimes calls the black fridge a microwave, never the other
 way round. A microwave box mostly inside a fridge box of the same frame (`fridge_wins_contain`) at the same depth
-(`fridge_wins_dz_m`), a microwave detection whose 3D centre is inside a fridge track's box, and a microwave track on a
+(`fridge_wins_dz_m`), a microwave detection whose 3D centre is inside a confirmed fridge track's box, and a microwave track on a
 fridge track are all the fridge. A microwave on a counter in front of a fridge is nearer than the fridge, and one
 standing on top of a fridge is above its box: both stay microwaves.
 
