@@ -13,11 +13,20 @@ Topics:
   camera_info_topic  (/scene_camera/color/camera_info)       in   color intrinsics; each message = one output frame
   output_topic       (/perception/object_detections)         out  tracked objects, one message per camera frame
   markers_topic      (/perception/odom3d/markers)            out  3D boxes in odom_frame for Foxglove/RViz
+  table_clear_topic  (/perception/table_clear)               out  each table's top and its clear part as masks, per
+                                                                  detection frame, only while subscribed ("" = off)
 
 Output per object: instance_id "<label>_<track id>" (stable), perception_class, score (smoothed), state VISIBLE (box
 = re-projected box) or OCCLUDED (in view behind something, or with publish_out_of_view also out of view; box all 0),
-has_pose with pose/size of the track's gravity-aligned 3D box in the camera optical frame. mask_id is 0 and
+has_pose with pose/size of the track's 3D box in the camera optical frame: gravity-aligned, turned about odom z by the
+box's yaw (a table's from its top, an object on a table's from that table), size along the box's own axes. mask_id is 0 and
 label_image is empty (masks are not re-projected).
+
+table_clear_topic (ObjectDetections, header = the detection frame's, so its depth frame has the same stamp): per
+shown table two objects sharing its pose/size (its turned box, as on output_topic): "table" (instance table_<id>), its
+mask the top's pixels that are not clear, and "table clear" (instance table_<id>_clear), its mask the clear pixels. The
+whole visible top is the union of the two masks; box = the mask's bounding box. A part with no pixels is STATE_OCCLUDED
+with a zero box; with no mask at all label_image is 0x0. See core.Odom3DTracker.table_clear.
 
 Pose source: TF odom_frame <- camera optical frame at each stamp. If the TF tree has no base->camera link (the
 flatbot bags), set camera_extrinsic = [x, y, z, qx, qy, qz, qw] of the optical frame in base_frame (from
@@ -29,6 +38,7 @@ classes.yaml labels, plus "tv" which may only ever confirm a fridge-shaped objec
 
 from __future__ import annotations
 
+import array
 import collections
 import functools
 import threading
@@ -50,7 +60,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 
 from rammp_perception_interfaces.msg import DetectedObject, ObjectDetections
 
-from .core import Odom3DTracker
+from .core import Odom3DTracker, rot_z
 
 LABEL_KINDS = {
     "fridge": "refrigerator",
@@ -158,6 +168,68 @@ class StampCache:
             return self.items[k] if abs(k - t) <= slop else None
 
 
+def table_clear_msg(header, tables, T_odom_cam, shape) -> ObjectDetections:
+    """core.table_clear's tables as ObjectDetections: per table a "table" object (mask: the top's pixels that are not
+    clear) and a "table clear" object (mask: the clear pixels), both with the table's turned box in the camera frame,
+    and one mono16 label image."""
+    H, W = shape
+    labels = np.zeros((H, W), np.uint16)
+    T_co = np.linalg.inv(T_odom_cam)
+    out = ObjectDetections()
+    out.header = header
+    for k, tb in enumerate(tables):
+        c = T_co[:3, :3] @ tb["pos_odom"] + T_co[:3, 3]
+        q = quaternion_from_matrix(T_co[:3, :3] @ rot_z(tb["yaw"]))
+        for mask, cls, suffix, mid in (
+            (tb["top"] & ~tb["clear"], "table", "", 2 * k + 1),
+            (tb["clear"], "table clear", "_clear", 2 * k + 2),
+        ):
+            d = DetectedObject()
+            d.instance_id = f"table_{tb['tid']}{suffix}"
+            d.perception_class = cls
+            d.score = 1.0
+            d.state = DetectedObject.STATE_VISIBLE
+            if mask.any():
+                ys, xs = np.nonzero(mask)
+                d.box = [
+                    float(xs.min()),
+                    float(ys.min()),
+                    float(xs.max()),
+                    float(ys.max()),
+                ]
+                d.mask_id = mid
+                labels[mask] = mid
+            else:  # nothing of this part in view (a bare table has no "table" part): a zero box means not visible
+                d.box, d.mask_id = [0.0] * 4, 0
+                d.state = DetectedObject.STATE_OCCLUDED
+            d.has_pose = True
+            d.pose.position = Point(x=float(c[0]), y=float(c[1]), z=float(c[2]))
+            (
+                d.pose.orientation.x,
+                d.pose.orientation.y,
+                d.pose.orientation.z,
+                d.pose.orientation.w,
+            ) = (float(v) for v in q)
+            d.size = Vector3(
+                x=float(tb["size"][0]), y=float(tb["size"][1]), z=float(tb["size"][2])
+            )
+            out.objects.append(d)
+    if not labels.any():
+        return out  # no mask: label_image stays 0x0, as the message allows (not 512 KB of zeros per frame)
+    li = out.label_image
+    li.header = header
+    li.height, li.width, li.encoding, li.is_bigendian, li.step = (
+        H,
+        W,
+        "mono16",
+        0,
+        2 * W,
+    )
+    # an array: assigning bytes runs Humble's per-byte checks (26 ms a message, against 0.1 ms)
+    li.data = array.array("B", labels.tobytes())
+    return out
+
+
 class Odom3dNode(Node):
     def __init__(self):
         super().__init__("odom3d", namespace="perception")
@@ -169,6 +241,7 @@ class Odom3dNode(Node):
         self.info_topic = p("camera_info_topic", "/scene_camera/color/camera_info")
         output_topic = p("output_topic", "/perception/object_detections")
         markers_topic = p("markers_topic", "/perception/odom3d/markers")
+        table_clear_topic = p("table_clear_topic", "/perception/table_clear")
         self.odom_frame = p("odom_frame", "odom")
         self.base_frame = p("base_frame", "base_link")
         extr = list(
@@ -200,6 +273,11 @@ class Odom3dNode(Node):
         self.depths = StampCache()
         self.pub = self.create_publisher(ObjectDetections, output_topic, 10)
         self.markers = self.create_publisher(MarkerArray, markers_topic, 2)
+        self.clear_pub = (
+            self.create_publisher(ObjectDetections, table_clear_topic, 2)
+            if table_clear_topic
+            else None
+        )
         self.tf = Buffer(cache_time=Duration(seconds=10.0))
         self.tf_listener = TransformListener(self.tf, self, spin_thread=True)
 
@@ -354,8 +432,19 @@ class Odom3dNode(Node):
             dets.append(dict(kind=kind, score=float(o.score), box=box, mask=mask))
         with self.lock:
             self.tracker.update(t, T, D, dets)
+        # outside the lock, so the camera-rate render does not wait on it: only this thread changes the tracks, and
+        # table_clear only reads them
+        clear = (
+            self.tracker.table_clear(T, D, dets)
+            if self.clear_pub is not None
+            and self.clear_pub.get_subscription_count() > 0
+            and D is not None
+            else None
+        )
         self.stats["upd"].append(time.perf_counter() - t0)
         self.stats["det_msgs"] += 1
+        if clear is not None:
+            self.clear_pub.publish(table_clear_msg(msg.header, clear, T, D.shape))
 
     def _box_mask(self, b):
         m = np.zeros((self.tracker.H, self.tracker.W), bool)
@@ -413,9 +502,6 @@ class Odom3dNode(Node):
                 stamp_s(info.header), T, D, self.publish_out_of_view
             )
         R_co = np.linalg.inv(T)[:3, :3]
-        q = quaternion_from_matrix(
-            R_co
-        )  # odom (gravity-aligned box) axes in the camera frame
         out = ObjectDetections()
         out.header = info.header
         for o in objs:
@@ -432,6 +518,9 @@ class Odom3dNode(Node):
             d.box = [float(v) for v in o["box"]] if visible else [0.0] * 4
             d.mask_id = 0
             d.has_pose = True
+            q = quaternion_from_matrix(
+                R_co @ rot_z(o["yaw"])
+            )  # the box's axes in the camera frame
             d.pose.position = Point(
                 x=float(o["pos_cam"][0]),
                 y=float(o["pos_cam"][1]),
@@ -461,12 +550,16 @@ class Odom3dNode(Node):
         clear.action = Marker.DELETEALL
         arr.markers.append(clear)
         with self.lock:
+            # copies: the detection worker updates the tracks once the lock is released
             tracks = [
-                (tr.id, self.tracker.label(tr), tr.c.copy(), tr.size.copy(), tr.dormant)
+                (tr.id, self.tracker.label(tr), *self.tracker.box(tr), tr.dormant)
                 for tr in self.tracker.tracks
                 if tr.confirmed
             ]
-        for tid, label, c, s, dormant in tracks:
+            tracks = [
+                (i, lb, c.copy(), sz.copy(), yw, d) for i, lb, c, sz, yw, d in tracks
+            ]
+        for tid, label, c, s, yaw, dormant in tracks:
             for kind in (Marker.CUBE, Marker.TEXT_VIEW_FACING):
                 m = Marker()
                 m.header.frame_id, m.header.stamp = self.odom_frame, stamp
@@ -481,7 +574,12 @@ class Odom3dNode(Node):
                     y=float(c[1]),
                     z=float(c[2] + (s[2] / 2 + 0.1 if kind != Marker.CUBE else 0.0)),
                 )
-                m.pose.orientation.w = 1.0
+                (
+                    m.pose.orientation.x,
+                    m.pose.orientation.y,
+                    m.pose.orientation.z,
+                    m.pose.orientation.w,
+                ) = (float(v) for v in quaternion_from_matrix(rot_z(yaw)))
                 if kind == Marker.CUBE:
                     m.scale = Vector3(
                         x=float(max(s[0], 0.05)),

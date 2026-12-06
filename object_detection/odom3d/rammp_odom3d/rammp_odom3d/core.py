@@ -24,6 +24,12 @@ Tables (table_source "both", the default) come two ways:
     from the floor to that top. The mask's own depth (top, legs and the floor between them) put it in mid-air.
 "under_microwave" keeps only the first, "detector" only the detector's tables, ungrounded.
 
+Boxes are gravity-aligned and turned about z by a yaw: a table's from the rectangle of its top in the depth (the
+counter's surface cells, a detector table's ground surface), and an object standing on a table takes that table's yaw,
+its size measured in that frame. Anything else is axis-aligned in odom (yaw 0). The image box stays the detection's
+box carried as a card at the object's depth (the counter's: its visible surface cells): on the Dec 4-5 bags it matched
+the next detection better than the 3D box projected (median IoU 0.98 vs 0.89), since the depth sees only the front.
+
 Cups and food containers share one class group, and a food container wins over a cup on it: a box mostly inside a
 food container's box (the detector boxes a bowl's rim again, and calls it a cup too) is that container, and a cup
 track on a container track is merged into the container.
@@ -32,7 +38,7 @@ track on a container track is merged into the container.
 from __future__ import annotations
 
 import numpy as np
-from scipy.ndimage import binary_erosion
+from scipy.ndimage import binary_dilation, binary_erosion, label
 from scipy.optimize import linear_sum_assignment
 
 from .support import SupportGrid
@@ -128,6 +134,24 @@ DEFAULTS = dict(
         1.15,
     ),  # odom z a detector table's top may have; its surface is looked for in this range
     table_on_counter_m=0.15,  # a detector table this close to a counter's height and touching it is that counter
+    # table_clear(): which part of each table's top is clear, per depth frame. A depth point is on the top within a
+    # tolerance that grows with range (the scene camera's depth on a bare table bands -3..+3 cm at 1 m, seen from the
+    # chair: a fixed 1.5 cm called 12 % of an empty table an obstacle); an obstacle is a detected object, a tracked
+    # object's box, or a point clearly taller than that noise
+    clear_tol_m=0.012,  # on-the-top tolerance near the camera ...
+    clear_tol_growth=0.1,  # ... plus this times (range - clear_tol_from_m)^2
+    clear_tol_from_m=0.6,
+    clear_tol_max_m=0.05,  # ... at most (farther, the legs and the floor under a table would pass)
+    clear_min_up=0.8,  # a top point faces up: |normal z| (from the depth) at least this (~37 deg); not a wall's foot
+    clear_obstacle_m=0.04,  # a point this far above the top (or 1.5x the tolerance) is something on it
+    clear_margin_m=0.02,  # clear = at least this far from any obstacle (consumers add their own footprint)
+    clear_cell_m=0.01,
+    # oriented boxes: a table's yaw is the smallest rectangle round its top's cells, with this fraction of them trimmed
+    # off each side (stray cells, smear); each refit moves the yaw this far toward the new one
+    rect_trim=0.01,
+    yaw_alpha=0.5,
+    draw_trim=0.02,  # an object on a table: its size is its points' extent with this fraction cut off each side
+    on_table_m=0.10,  # an object whose bottom is this close to a table's top, over its footprint, stands on it
     support={},  # support.SUPPORT_DEFAULTS overrides
 )
 
@@ -187,6 +211,73 @@ def _inside3d(p, lo, hi, m=0.05):
     return _inside(p, lo, hi, m) and bool(lo[2] - m <= p[2] <= hi[2] + m)
 
 
+def rot_z(yaw):
+    c, s = np.cos(yaw), np.sin(yaw)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+def wrap90(a):
+    """An angle as a rectangle's yaw, in [-45, 45) deg: a rectangle turned by 90 deg is the same rectangle."""
+    return (a + np.pi / 4) % (np.pi / 2) - np.pi / 4
+
+
+def to_yaw_frame(xy, yaw):
+    """2D points (N, 2) in the frame turned by yaw: R(yaw)^T xy."""
+    c, s = np.cos(yaw), np.sin(yaw)
+    return np.column_stack([xy[:, 0] * c + xy[:, 1] * s, -xy[:, 0] * s + xy[:, 1] * c])
+
+
+def rect_extent(xy, yaw, trim):
+    """lo, hi (2,) of points in the yaw frame, trim of them cut off each side."""
+    u = to_yaw_frame(xy, yaw)
+    return np.percentile(u, 100 * trim, axis=0), np.percentile(
+        u, 100 * (1 - trim), axis=0
+    )
+
+
+def rect_fit(xy, trim=0.01):
+    """Yaw (in [-45, 45) deg) of the smallest rectangle round 2D points, trim of them cut off each side (a few
+    stray cells do not turn it): a 1-degree search, refined to 0.1 degree."""
+    xy = np.asarray(xy, dtype=np.float64)
+    if len(xy) > 3000:
+        xy = xy[:: len(xy) // 3000 + 1]
+    xy = xy - xy.mean(0)
+
+    def best(angles):
+        c, s = np.cos(angles)[:, None], np.sin(angles)[:, None]
+        u = np.stack([xy[:, 0] * c + xy[:, 1] * s, -xy[:, 0] * s + xy[:, 1] * c], -1)
+        lo = np.percentile(u, 100 * trim, axis=1)
+        hi = np.percentile(u, 100 * (1 - trim), axis=1)
+        return angles[int(np.argmin(np.prod(hi - lo, -1)))]
+
+    a = best(np.radians(np.arange(-45.0, 45.0, 1.0)))
+    return float(wrap90(best(a + np.radians(np.arange(-1.0, 1.01, 0.1)))))
+
+
+def main_blob(cells, res, bridge=2):
+    """The largest group of grid cells (N, 2 cell centres), joined across gaps up to bridge - 1 cells wide as the
+    support grid joins them (a parked camera's top has such gaps): a stool top beside the table at its height is not
+    the table."""
+    ij = np.floor(cells / res).astype(np.int64)
+    ij -= ij.min(0)
+    G = np.zeros(ij.max(0) + 1, bool)
+    G[ij[:, 0], ij[:, 1]] = True
+    r = max(int(bridge) - 1, 0)
+    # a gap of r cells closes when each side grows by ceil(r / 2)
+    J = binary_dilation(G, np.ones((2 * ((r + 1) // 2) + 1,) * 2, bool)) if r else G
+    lab, n = label(J, structure=np.ones((3, 3), bool))
+    if n <= 1:
+        return cells
+    k = lab[ij[:, 0], ij[:, 1]]
+    return cells[k == np.argmax(np.bincount(k)[1:]) + 1]
+
+
+def in_box_xy(x, y, c, size, yaw, m=0.0):
+    """Points (x, y) inside a box's footprint (turned by yaw), m margin."""
+    u = to_yaw_frame(np.column_stack([x - c[0], y - c[1]]), yaw)
+    return (np.abs(u[:, 0]) <= size[0] / 2 + m) & (np.abs(u[:, 1]) <= size[1] / 2 + m)
+
+
 def lift_points(mask, depth_mm, K, box=None, erode=2, step=2, zmax=5.0):
     """3D points (optical frame) of a mask from registered depth. Reads only the box crop if box is given."""
     x0 = y0 = 0
@@ -239,7 +330,10 @@ class Track:
         "label_shown",
         "cut_born",  # started from a detection cut by the image side: confirmed on more evidence
         "surface",  # table from a support surface: dict(z, area, cells, microwave); None for detector tracks
-        "ground",  # a detector table's top from the support surface: dict(z, lo, hi); None until found
+        "ground",  # a detector table's top from the support surface: dict(z, lo, hi, yaw, ulo, uhi); None until found
+        "yaw",  # the box's turn about z (rad): a table's from its top, an object's from the table it stands on, else 0
+        "osize",  # an object's size in the yaw frame (smoothed like size); a table's size is already in its frame
+        "on_table",  # id of the table an object stands on (its box is then turned and sized in the table's frame), or None
     )
 
     @property
@@ -336,11 +430,12 @@ class Odom3DTracker:
                 size=np.maximum(hi - lo, 0.03),
                 z=float(np.median(P[:, 2])),
                 bottom=float(lo[2]),
+                pts=Po[:: max(1, len(Po) // 400)],  # for the size in a yaw frame
             )
             if (
                 np.max(m["size"]) > self.p["max_size"][g]
             ):  # gross lift failure -> 2D-only measurement
-                m.update(c=None, size=None, lo=None, hi=None)
+                m.update(c=None, size=None, lo=None, hi=None, pts=None)
         m["birth_ok"] = m["c"] is not None and self._plausible(m)
         if m["c"] is None and d["kind"] == "tv":
             return None  # a tv we cannot place in 3D is never evidence for a fridge
@@ -435,21 +530,23 @@ class Odom3DTracker:
         )
 
     def _visibility(self, tr, T_co, depth_mm):
-        """(unclipped box, in_view, occluded, depth)."""
+        """(unclipped box, in_view, occluded, depth, mostly): in_view = shown (most of the box in the image, or 2 % of the
+        image); mostly = most of it in the image, so a missed detection counts against the track."""
         if getattr(tr, "surface", None) is not None:
             box, z, occ = self._project_surface(tr, T_co, depth_mm)
             if box is None:
-                return None, False, False, None
+                return None, False, False, None, False
             in_view = 0.2 < z < self.p["max_range_m"] and _area(box) > 100
-            return box, in_view, occ, z
+            return box, in_view, occ, z, in_view
         box, z = self._project_bb(tr.bb, T_co)
         if box is None:
-            return None, False, False, None
+            return None, False, False, None, False
         cb = self._clip(box)
         area, carea = _area(box), _area(cb)
         frac = carea / area if area > 0 else 0
+        # in view: most of the box, or a fair part of the image (an object half out of the side is still there)
         in_view = (
-            (frac > 0.5 or carea > 0.25 * self.W * self.H)
+            (frac > 0.5 or carea > 0.02 * self.W * self.H)
             and 0.2 < z < self.p["max_range_m"]
             and carea > 100
         )
@@ -460,7 +557,7 @@ class Odom3DTracker:
             v = v[v > 0]
             if len(v) > 10:
                 occluded = (v / 1000.0 < z - 0.35).mean() > 0.6
-        return box, in_view, occluded, z
+        return box, in_view, occluded, z, in_view and frac > 0.5
 
     # ------------------------------------------------------------ update
     def update(self, t, T_odom_cam, depth_mm, dets):
@@ -566,8 +663,10 @@ class Odom3DTracker:
                 continue
             if tr.surface is not None:
                 continue  # kept by its microwave and the depth, not by detections
-            _, in_view, occ, _ = vis[tr.id]
-            if in_view and not occ:
+            _, in_view, occ, _, mostly = vis[tr.id]
+            if (
+                mostly and not occ
+            ):  # a strip at the image side is shown, but a miss there is no evidence
                 tr.p_exist *= p["decay"][tr.group]
 
         # births
@@ -602,6 +701,7 @@ class Odom3DTracker:
             self._tables_under_microwaves(t)
             if self.p["table_source"] == "both":
                 self._ground_tables(t)
+        self._align_to_tables()
 
     def _tables_under_microwaves(self, t):
         """One table track per counter a confirmed microwave stands on: the connected surface at the microwave's
@@ -666,10 +766,18 @@ class Odom3DTracker:
                 tr.hist, tr.label_shown, tr.bb = {}, None, None
                 tr.cut_born = False
                 tr.ground = None
+                tr.yaw, tr.osize, tr.on_table = None, None, None
                 tr.score = tr.max_score = 0.0
                 self.tracks.append(tr)
             tr.lo, tr.hi = lo, hi
-            tr.c, tr.size = (lo + hi) / 2, np.maximum(hi - lo, 0.03)
+            # its box: the rectangle round its cells, turned as they lie
+            h = self.support.p["res"] / 2
+            blob = main_blob(s["cells"], 2 * h, self.support.p["bridge"])
+            tr.yaw = self._refit_yaw(tr.yaw, blob)
+            ulo, uhi = rect_extent(blob, tr.yaw, p["rect_trim"])
+            ulo, uhi = ulo - h, uhi + h
+            tr.c = np.r_[rot_z(tr.yaw)[:2, :2] @ ((ulo + uhi) / 2), (lo[2] + hi[2]) / 2]
+            tr.size = np.maximum(np.r_[uhi - ulo, hi[2] - lo[2]], 0.03)
             tr.surface = dict(
                 z=s["z"], area=s["area"], cells=s["cells"], microwave=mw.id
             )
@@ -759,8 +867,20 @@ class Odom3DTracker:
                     tr.lo[:2], tr.hi[:2], (zlo + zhi) / 2, (zhi - zlo) / 2
                 )
                 if s is not None and s["area"] >= p["table_min_area_m2"]:
+                    old = tr.ground["yaw"] if tr.ground is not None else None
+                    h = self.support.p["res"] / 2
+                    blob = main_blob(s["cells"], 2 * h, self.support.p["bridge"])
+                    yaw = self._refit_yaw(old, blob)
+                    ulo, uhi = rect_extent(blob, yaw, p["rect_trim"])
                     tr.ground = dict(
-                        z=float(s["z"]), lo=s["lo"][:2].copy(), hi=s["hi"][:2].copy()
+                        z=float(s["z"]),
+                        lo=s["lo"][:2].copy(),
+                        hi=s["hi"][:2].copy(),
+                        yaw=yaw,
+                        ulo=ulo - h,
+                        uhi=uhi + h,
+                        # the detections' extent in the top's frame (see _update_track), kept across refits
+                        ext=tr.ground.get("ext") if tr.ground is not None else None,
                     )
             g = tr.ground
             if g is not None:
@@ -781,9 +901,83 @@ class Odom3DTracker:
                 lo_xy, hi_xy = tr.lo[:2], tr.hi[:2]
                 top = float(np.clip(tr.hi[2], zlo, zhi))
             tr.lo, tr.hi = np.r_[lo_xy, 0.0], np.r_[hi_xy, top]
-            tr.c, tr.size = (tr.lo + tr.hi) / 2, np.maximum(tr.hi - tr.lo, 0.03)
+            if g is not None:
+                # the box, turned as the top lies, from the floor to the top: over the top's rectangle and the
+                # detections' extent in that frame (from across the room the depth shows only a strip of the top)
+                tr.yaw = g["yaw"]
+                ulo, uhi = g["ulo"], g["uhi"]
+                e = g.get("ext")
+                if e is not None and abs(e["yaw"] - tr.yaw) < np.radians(5):
+                    off = to_yaw_frame(e["c"][None], tr.yaw)[
+                        0
+                    ]  # its anchor, in the top's frame
+                    ulo, uhi = (
+                        np.minimum(ulo, off + e["lo"]),
+                        np.maximum(uhi, off + e["hi"]),
+                    )
+                tr.c = np.r_[rot_z(tr.yaw)[:2, :2] @ ((ulo + uhi) / 2), top / 2]
+                tr.size = np.maximum(np.r_[uhi - ulo, top], 0.03)
+            else:
+                tr.yaw = 0.0
+                tr.c, tr.size = (tr.lo + tr.hi) / 2, np.maximum(tr.hi - tr.lo, 0.03)
         if drop:
             self.tracks = [tr for tr in self.tracks if tr.id not in drop]
+
+    def _refit_yaw(self, old, cells):
+        """A table's yaw from its top's cells, moved yaw_alpha of the way from the old one (None: taken as is)."""
+        new = rect_fit(cells, self.p["rect_trim"])
+        if old is None:
+            return new
+        # not wrapped again: near 45 deg that flipped the yaw by 90 deg, and the box with it
+        return float(old + self.p["yaw_alpha"] * wrap90(new - old))
+
+    def _align_to_tables(self):
+        """An object standing on a table (its bottom near the top, its centre over the footprint) takes the table's yaw;
+        anything else is axis-aligned. Its size in the new frame comes from its next measurement (a large turn), or is
+        kept (a table's yaw refit by a degree or two)."""
+        tables = [
+            x
+            for x in self.tracks
+            if x.group == "table"
+            and x.confirmed
+            and x.yaw is not None
+            and x.lo is not None
+        ]
+        for tr in self.tracks:
+            if tr.group == "table" or tr.lo is None:
+                continue
+            on = next(
+                (
+                    tb
+                    for tb in tables
+                    if abs(float(tr.lo[2]) - float(tb.hi[2])) < self.p["on_table_m"]
+                    and bool(
+                        in_box_xy(
+                            np.r_[tr.c[0]], np.r_[tr.c[1]], tb.c, tb.size, tb.yaw, 0.05
+                        )[0]
+                    )
+                ),
+                None,
+            )
+            yaw = on.yaw if on is not None else 0.0
+            if (
+                on is None
+                or tr.on_table != on.id
+                or abs(wrap90(yaw - tr.yaw)) > np.radians(10)
+            ):
+                tr.osize = None  # measured afresh in the new frame
+            tr.yaw, tr.on_table = yaw, (on.id if on is not None else None)
+
+    def box(self, tr):
+        """A track's 3D box in odom: (centre, size along its own axes, yaw about z). An object on a table is turned and
+        sized along the table's axes; anything else is as before, axis-aligned."""
+        if tr.group == "table":
+            return tr.c, tr.size, (tr.yaw or 0.0)
+        if (
+            tr.osize is None or tr.on_table is None
+        ):  # not measured along the table's axes (yet): axis-aligned
+            return tr.c, tr.size, 0.0
+        return tr.c, tr.osize, tr.yaw
 
     def _fridge_wins(self, meas):
         """A microwave detection over a fridge detection in the same frame is that fridge: its box mostly inside the
@@ -949,6 +1143,7 @@ class Odom3DTracker:
         tr.confirmed, tr.score, tr.label_shown = False, m["score"], None
         tr.surface = None
         tr.ground = None
+        tr.yaw, tr.osize, tr.on_table = 0.0, None, None
         tr.cut_born = cut
         tr.max_score = m["score"] if m["kind"] != "tv" else 0.0
         self.tracks.append(tr)
@@ -976,6 +1171,16 @@ class Odom3DTracker:
             tr.P = (1 - Kg) * P
             if not m["partial"]:
                 tr.size = 0.8 * tr.size + 0.2 * m["size"]
+                if tr.on_table is not None and m.get("pts") is not None:
+                    # the drawn size, in the box's own (yaw) frame: the 2-98 % extent of the points (the 8-92 % one
+                    # above is for matching; drawn, it fell 16 % short of the object on each axis)
+                    ulo, uhi = rect_extent(m["pts"][:, :2], tr.yaw, p["draw_trim"])
+                    zlo, zhi = np.percentile(
+                        m["pts"][:, 2],
+                        [100 * p["draw_trim"], 100 * (1 - p["draw_trim"])],
+                    )
+                    ms = np.maximum(np.r_[uhi - ulo, zhi - zlo], 0.03)
+                    tr.osize = ms if tr.osize is None else 0.8 * tr.osize + 0.2 * ms
             # accumulated extent: grow quickly toward new surface evidence, shrink slowly
             for arr, new, outward in (
                 (tr.lo, m["lo"], m["lo"] < tr.lo),
@@ -984,6 +1189,27 @@ class Odom3DTracker:
                 arr += np.where(outward, 0.1 if m["partial"] else 0.3, 0.03) * (
                     new - arr
                 )
+            g = tr.ground
+            if tr.group == "table" and g is not None and m.get("pts") is not None:
+                # a detector table's footprint in its top's frame, about a point on the table (about the odom origin,
+                # a small turn of the yaw moved it by the table's distance from there), grown and shrunk like lo/hi
+                xy, e = m["pts"][:, :2], g.get("ext")
+                if e is None or abs(e["yaw"] - g["yaw"]) >= np.radians(5):
+                    c0 = xy.mean(0)
+                    ulo, uhi = rect_extent(xy - c0, g["yaw"], 0.08)
+                    g["ext"] = dict(yaw=g["yaw"], c=c0, lo=ulo, hi=uhi)
+                else:
+                    e["yaw"] = g[
+                        "yaw"
+                    ]  # a small turn: the same rectangle about the same point, turned with the top
+                    ulo, uhi = rect_extent(xy - e["c"], e["yaw"], 0.08)
+                    for arr, new, outward in (
+                        (e["lo"], ulo, ulo < e["lo"]),
+                        (e["hi"], uhi, uhi > e["hi"]),
+                    ):
+                        arr += np.where(outward, 0.1 if m["partial"] else 0.3, 0.03) * (
+                            new - arr
+                        )
             z = m["z"]
         else:
             z = float(transform(T_co, tr.c[None])[0, 2])
@@ -1129,17 +1355,207 @@ class Odom3DTracker:
             tr.label_shown = best  # hysteresis: a new label must clearly win
         return tr.label_shown
 
+    # ------------------------------------------------------------ the tables' clear part
+    def table_clear(self, T_odom_cam, depth_mm, dets=()):
+        """Which part of each shown table's top (confirmed, p_exist >= show_p) is clear, in this depth frame: a list of dict(tid, top, clear,
+        pos_odom, size, yaw) with `top` and `clear` HxW bool masks (clear is part of top). `top`: depth points on the top
+        (inside its footprint, within the range-dependent tolerance of its height); `clear`: those at least
+        clear_margin_m from anything on it -- a detection's mask (dets as for update()), a tracked object's box, or a
+        point clearly taller than the depth noise. Pixels without depth are in neither. Pure: changes no track."""
+        p = self.p
+        if depth_mm is None:
+            return []
+        tables = [  # the tables render() shows
+            tr
+            for tr in self.tracks
+            if tr.group == "table"
+            and tr.confirmed
+            and tr.p_exist >= p["show_p"]
+            and tr.lo is not None
+        ]
+        if not tables:
+            return []
+        T_oc = np.asarray(T_odom_cam, dtype=np.float64)
+        H, W = depth_mm.shape
+        v, u = np.mgrid[0:H, 0:W]
+        z = depth_mm.astype(np.float64) / 1000.0
+        ok = (z > 0.2) & (z < p["max_range_m"])
+        Pc = np.stack(
+            [
+                (u - self.K[0, 2]) * z / self.K[0, 0],
+                (v - self.K[1, 2]) * z / self.K[1, 1],
+                z,
+            ],
+            -1,
+        )
+        P = Pc @ T_oc[:3, :3].T + T_oc[:3, 3]
+        # the pixels of detections of what stands on a table (small objects, a microwave), at a score that could
+        # start a track: a weak detection's mask can cover half the image (a 0.10 "refrigerator" over the whole
+        # counter, bag 2026-12-04_175006). A fridge beside a table shows through its depth and its track's box.
+        det_px = np.zeros((H, W), bool)
+        for d in dets:
+            g = GROUP.get(d["kind"])
+            if g not in ("small", "microwave") or d["score"] < p["birth_score"][g]:
+                continue
+            m = d.get("mask")
+            m = m() if callable(m) else m
+            if m is not None:
+                det_px |= m
+        objs = [
+            x
+            for x in self.tracks
+            if x.group != "table" and x.p_exist > 0 and x.lo is not None
+        ]
+        res, margin = p["clear_cell_m"], p["clear_margin_m"]
+        out = []
+        for tr in tables:
+            top_z = float(tr.hi[2])
+            lo = tr.lo[:2] - margin - res
+            shape = tuple(
+                np.ceil((tr.hi[:2] + margin + res - lo) / res).astype(int) + 1
+            )
+            hi = lo + np.array(shape) * res
+            # the pixels over the table's footprint (plus the margin), and the image window round them: the work below
+            # runs on that window only
+            near = (
+                ok
+                & (P[..., 0] > lo[0])
+                & (P[..., 1] > lo[1])
+                & (P[..., 0] < hi[0])
+                & (P[..., 1] < hi[1])
+            )
+            near &= np.abs(P[..., 2] - top_z) < 1.5
+            if not near.any():
+                continue
+            ys, xs = np.nonzero(near.any(1))[0], np.nonzero(near.any(0))[0]
+            r0, r1, c0, c1 = (
+                max(ys[0] - 2, 0),
+                min(ys[-1] + 3, H),
+                max(xs[0] - 2, 0),
+                min(xs[-1] + 3, W),
+            )
+            w = (slice(r0, r1), slice(c0, c1))
+            Pw, okw, nearw, detw = P[w], ok[w], near[w], det_px[w]
+            rng = np.linalg.norm(Pc[w], axis=-1)
+            tol = (
+                p["clear_tol_m"]
+                + p["clear_tol_growth"]
+                * np.clip(rng - p["clear_tol_from_m"], 0, None) ** 2
+            )
+            tol = np.minimum(tol, p["clear_tol_max_m"])
+            h = Pw[..., 2] - top_z
+            cand = (
+                nearw & (np.abs(h) < tol) & ~detw
+            )  # a detected object's base is the object, not the top
+            cand[cand] = self._footprint(tr, Pw[..., 0][cand], Pw[..., 1][cand])
+            top = cand & self._facing_up(Pw, okw, cand)
+            if not top.any():
+                continue
+            tall = np.maximum(p["clear_obstacle_m"], 1.5 * tol)
+            obst_px = nearw & (((h > tall) & (h < 1.5)) | (detw & (h > -tol)))
+            g = np.zeros(shape, bool)
+            ij = np.clip(
+                np.floor((Pw[obst_px][:, :2] - lo) / res).astype(int),
+                0,
+                np.array(shape) - 1,
+            )
+            g[ij[:, 0], ij[:, 1]] = True
+            for o in objs:  # tracked objects standing on the top, also where this frame does not see them
+                if o.lo[2] > top_z + 0.3 or o.hi[2] < top_z - 0.02:
+                    continue
+                # the cells under the object's (turned) box, in the window of its axis-aligned extent
+                oc, osz, oyaw = self.box(o)
+                half = np.abs(rot_z(oyaw)[:2, :2]) @ (np.asarray(osz[:2]) / 2)
+                a = np.clip(
+                    np.floor((oc[:2] - half - lo) / res).astype(int),
+                    0,
+                    np.array(shape) - 1,
+                )
+                b = np.clip(
+                    np.ceil((oc[:2] + half - lo) / res).astype(int),
+                    0,
+                    np.array(shape) - 1,
+                )
+                ii, jj = np.mgrid[a[0] : b[0] + 1, a[1] : b[1] + 1]
+                inside = in_box_xy(
+                    lo[0] + (ii.ravel() + 0.5) * res,
+                    lo[1] + (jj.ravel() + 0.5) * res,
+                    oc,
+                    osz,
+                    oyaw,
+                    res,
+                )
+                g[ii.ravel()[inside], jj.ravel()[inside]] = True
+            r = int(np.ceil(margin / res))
+            if r > 0 and g.any():
+                yy, xx = np.mgrid[-r : r + 1, -r : r + 1]
+                g = binary_dilation(g, yy * yy + xx * xx <= r * r)
+            ij = np.clip(
+                np.floor((Pw[top][:, :2] - lo) / res).astype(int),
+                0,
+                np.array(shape) - 1,
+            )
+            clear_w = np.zeros(top.shape, bool)
+            clear_w[top] = ~g[ij[:, 0], ij[:, 1]]
+            top_f, clear_f = np.zeros((H, W), bool), np.zeros((H, W), bool)
+            top_f[w], clear_f[w] = top, clear_w
+            c, size, yaw = self.box(tr)
+            out.append(
+                dict(
+                    tid=tr.id,
+                    top=top_f,
+                    clear=clear_f,
+                    pos_odom=c.copy(),
+                    size=size.copy(),
+                    yaw=float(yaw),
+                )
+            )
+        return out
+
+    def _facing_up(self, P, ok, where):
+        """Of the pixels `where`, those whose surface faces up: the normal from the neighbours 2 px away (central
+        differences, odom) within acos(clear_min_up) of vertical. Border pixels are not."""
+        H, W = where.shape
+        out = np.zeros((H, W), bool)
+        if H < 5 or W < 5:
+            return out
+        dx = P[2:-2, 4:] - P[2:-2, :-4]
+        dy = P[4:, 2:-2] - P[:-4, 2:-2]
+        n = np.cross(dx, dy)
+        nn = np.linalg.norm(n, axis=-1)
+        good = ok[2:-2, 4:] & ok[2:-2, :-4] & ok[4:, 2:-2] & ok[:-4, 2:-2] & (nn > 0)
+        out[2:-2, 2:-2] = good & (
+            np.abs(n[..., 2]) >= self.p["clear_min_up"] * np.maximum(nn, 1e-12)
+        )
+        return out & where
+
+    def _footprint(self, tr, x, y):
+        """Inside a table's footprint: a counter's surface cells, a detector table's (turned) box."""
+        if tr.surface is not None:
+            res = self.support.p["res"]
+            cells = np.floor(tr.surface["cells"] / res).astype(np.int64)
+            key = lambda i, j: i * (1 << 32) + j  # noqa: E731
+            have = np.unique(key(cells[:, 0], cells[:, 1]))
+            k = key(
+                np.floor(x / res).astype(np.int64), np.floor(y / res).astype(np.int64)
+            )
+            return np.isin(k, have)
+        c, size, yaw = self.box(tr)
+        return in_box_xy(x, y, c, size, yaw)
+
     # ------------------------------------------------------------ output
     def render(self, t, T_odom_cam, depth_mm=None, include_out_of_view=False):
         """Objects to show in the camera frame at stamp t: list of dict(tid, label, box, score, state,
-        pos_odom, size, pos_cam). state is "visible" (in view; box valid), "occluded" (in view behind something)
-        or, with include_out_of_view, "out_of_view" (remembered, live, not in the image; box meaningless)."""
+        pos_odom, size, yaw, pos_cam): the 3D box is centred at pos_odom, size along its own axes, turned by yaw about z.
+        state is "visible" (in view; box valid), "occluded" (in view behind something) or, with include_out_of_view,
+        "out_of_view" (remembered, live, not in the image; box meaningless)."""
         T_co = np.linalg.inv(np.asarray(T_odom_cam, dtype=np.float64))
         out = []
         for tr in self.tracks:
             if not tr.confirmed or tr.p_exist < self.p["show_p"]:
                 continue
-            box, in_view, occ, _ = self._visibility(tr, T_co, depth_mm)
+            box, in_view, occ, _, _ = self._visibility(tr, T_co, depth_mm)
+            c, size, yaw = self.box(tr)
             if box is None or not in_view:
                 if include_out_of_view:
                     out.append(
@@ -1149,9 +1565,10 @@ class Odom3DTracker:
                             box=np.zeros(4),
                             score=float(tr.score),
                             state="out_of_view",
-                            pos_odom=tr.c.copy(),
-                            pos_cam=transform(T_co, tr.c[None])[0],
-                            size=tr.size.copy(),
+                            pos_odom=c.copy(),
+                            pos_cam=transform(T_co, c[None])[0],
+                            size=size.copy(),
+                            yaw=float(yaw),
                         )
                     )
                 continue
@@ -1162,9 +1579,10 @@ class Odom3DTracker:
                     box=self._clip(box),
                     score=float(tr.score),
                     state="occluded" if occ else "visible",
-                    pos_odom=tr.c.copy(),
-                    pos_cam=transform(T_co, tr.c[None])[0],
-                    size=tr.size.copy(),
+                    pos_odom=c.copy(),
+                    pos_cam=transform(T_co, c[None])[0],
+                    size=size.copy(),
+                    yaw=float(yaw),
                 )
             )
         return out

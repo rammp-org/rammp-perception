@@ -7,6 +7,7 @@
 # (p95 ~31 ms) on the Jetson Orin with the stack running; <1 ms per frame. Tables: the counter under a confirmed
 # microwave, from depth, and the detector's other tables standing on the floor at their surface's height
 # (tracker_params table_source: under_microwave for the counter only). A cup on a food container is the container.
+# /perception/table_clear: each table's top and its clear part as masks, per detection frame, only while subscribed.
 # Needs depth registered to color, and TF odom <- camera at image stamps (or camera_extrinsic, see below).
 id: object_tracker_odom3d
 implements: object_tracker
@@ -32,7 +33,7 @@ params:
   # moving the camera, or drop it once the URDF links base_link to the camera.
   camera_extrinsic: [0.8257, -0.2643, 0.9228, -0.5316, 0.5441, -0.4426, 0.4747]
   publish_out_of_view: false
-publishes: [/perception/object_detections, /perception/odom3d/markers]
+publishes: [/perception/object_detections, /perception/odom3d/markers, /perception/table_clear]
 subscribes:
   - /perception/object_detections_raw
   - /scene_camera/depth/image_rect_raw
