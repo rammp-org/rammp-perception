@@ -431,6 +431,118 @@ def test_one_false_microwave_detection_keeps_a_confirmed_table():
     )  # the same table, never deleted and reborn
 
 
+def test_stale_cup_votes_fade_and_the_food_container_returns():
+    """A bowl track that once had cup votes (a cup merged into it, or the bowl carried past the cups) is a food
+    container again once it keeps being detected as one. Before, only the label voted for faded, and the bowl stayed a
+    drink cup for good (snorlax, 2026-12-05: food_container_2 became drink_cup_2 while RF-DETR said food 0.71)."""
+    tr = Odom3DTracker(K, W, H)
+    track = None
+    for n in range(300):
+        k, t, yaw = n, n / 15.0, 0.9 * np.sin(2 * np.pi * n / 90)
+        T = T_odom_cam(yaw)
+        D, objs = render_scene(T, [DESK2, BOWL])
+        if k % 3 == 0 and objs[1] is not None:
+            tr.update(
+                t, T, D, [dict(kind="bowl", score=0.5, box=objs[1][0], mask=objs[1][1])]
+            )
+        if k == 45:
+            (track,) = [x for x in tr.tracks if x.group == "small" and x.confirmed]
+            track.hist["drink cup"] = 30.0  # as if merged in
+            assert tr.label(track) == "drink cup"
+        tr.render(t, T, D)
+    assert tr.label(track) == "food container"
+
+
+def small_track(tid, c, size, hist, label):
+    from rammp_odom3d.core import Track
+
+    tr = Track()
+    tr.id, tr.group, tr.confirmed = tid, "small", True
+    tr.c, tr.size = np.array(c, float), np.array(size, float)
+    tr.lo, tr.hi = tr.c - tr.size / 2, tr.c + tr.size / 2
+    tr.P, tr.bb, tr.p_exist, tr.hits, tr.first_t, tr.last_hit_t = (
+        np.full(3, 1e-3),
+        None,
+        1.0,
+        10,
+        0.0,
+        0.0,
+    )
+    tr.hist, tr.label_shown, tr.score, tr.max_score = dict(hist), label, 0.5, 0.5
+    tr.cut_born, tr.surface, tr.ground = False, None, None
+    return tr
+
+
+def test_a_cup_merged_into_a_food_container_brings_no_cup_votes():
+    tr = Odom3DTracker(K, W, H)
+    bowl = small_track(
+        1,
+        [2.0, 0.0, 0.75],
+        [0.15, 0.15, 0.07],
+        {"food container": 10.0},
+        "food container",
+    )
+    cup = small_track(
+        2, [2.05, 0.0, 0.77], [0.07, 0.07, 0.1], {"drink cup": 30.0}, "drink cup"
+    )
+    tr.tracks = [bowl, cup]
+    tr._merge()
+    assert [x.id for x in tr.tracks] == [1]
+    assert (
+        tr.tracks[0].hist.get("drink cup", 0.0) == 0.0
+        and tr.label(tr.tracks[0]) == "food container"
+    )
+
+
+def meas(kind, box, z, c, lo, hi):
+    from rammp_odom3d.core import GROUP
+
+    return dict(
+        group=GROUP[kind],
+        kind=kind,
+        score=0.5,
+        box=np.array(box, float),
+        z=z,
+        c=np.array(c, float),
+        lo=np.array(lo, float),
+        hi=np.array(hi, float),
+    )
+
+
+def test_a_glass_in_a_deep_bowl_is_the_food_container():
+    """Nested image boxes, depths 8 cm apart (the glass seen at the bowl's far side), its 3D centre inside the bowl's 3D
+    box: the food container. The same boxes with the glass's centre outside the bowl (in front of it) stay two."""
+    tr = Odom3DTracker(K, W, H)
+    bowl = meas(
+        "bowl",
+        [100, 100, 200, 180],
+        1.00,
+        [2.0, 0, 0.8],
+        [1.9, -0.1, 0.72],
+        [2.1, 0.1, 0.88],
+    )
+    glass_in = meas(
+        "cup",
+        [130, 110, 170, 170],
+        1.08,
+        [2.05, 0, 0.8],
+        [2.02, -0.03, 0.74],
+        [2.08, 0.03, 0.86],
+    )
+    out = tr._small_containment([bowl, glass_in])
+    assert [m["kind"] for m in out] == ["bowl"]
+    glass_front = meas(
+        "cup",
+        [130, 110, 170, 170],
+        0.92,
+        [1.85, 0, 0.78],
+        [1.82, -0.03, 0.72],
+        [1.88, 0.03, 0.84],
+    )
+    out = tr._small_containment([dict(bowl), glass_front])
+    assert sorted(m["kind"] for m in out) == ["bowl", "cup"]
+
+
 def test_cut_box_near_a_known_microwave_starts_no_second_one():
     # close up, a box cut by the image side lifts to a biased centre that can miss the track's gate
     # (bag 2026-12-05_113842: 0.67 m off, a second microwave). It is that microwave seen in part.

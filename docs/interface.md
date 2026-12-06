@@ -231,9 +231,9 @@ while the chair turns, and the detector's latency is made up for.
 
 **A food container wins over a cup on it.** Food containers and cups share one class group. The detector boxes a bowl
 twice, the whole bowl and its rim, and calls the rim a cup too. A small-object box at least 60% inside a larger one
-(`small_contain`), and at the same depth (`small_contain_dz_m`), is that object again: the larger box is kept, and it is a food container if either box says so. A
+(`small_contain`), and at the same depth (`small_contain_dz_m`) or with its 3D centre inside the larger one's 3D box (a glass in a bowl), is that object again: the larger box is kept, and it is a food container if either box says so. A
 cup track within 10 cm (`small_merge_m`) of a food container in the floor plane, or with a touching footprint, is
-merged into it and stays a food container unless cups clearly outvote it. A cup
+merged into it without its cup votes, and stays a food container unless cups clearly outvote it. Every vote fades all of a track's votes, so a label from old evidence wears off. A cup
 standing apart from the bowl keeps its own track and label.
 
 ### Wiring

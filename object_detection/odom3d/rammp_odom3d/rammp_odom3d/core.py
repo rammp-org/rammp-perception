@@ -683,8 +683,8 @@ class Odom3DTracker:
             self.tracks = [tr for tr in self.tracks if tr.id not in drop]
 
     def _small_containment(self, meas):
-        """Small objects: a box mostly inside a larger one, at the same depth, is that object again (a bowl's rim boxed a
-        second time, often as a cup). The larger is kept, and it is a food container if either says so. A box nearer
+        """Small objects: a box mostly inside a larger one, at the same depth or with its centre inside it in 3D, is that
+        object again (a bowl's rim boxed a second time, often as a cup; a glass in a bowl). The larger is kept, and it is a food container if either says so. A box nearer
         or farther than the larger one's (a cup in front of the bowl) is its own object, and so is one without depth."""
         small = sorted(
             (m for m in meas if m["group"] == "small"), key=lambda m: -_area(m["box"])
@@ -696,9 +696,7 @@ class Odom3DTracker:
                     k
                     for k in kept
                     if containment(m["box"], k["box"]) > self.p["small_contain"]
-                    and m["z"] is not None
-                    and k["z"] is not None
-                    and abs(m["z"] - k["z"]) < self.p["small_contain_dz_m"]
+                    and self._same_small_object(m, k)
                 ),
                 None,
             )
@@ -707,6 +705,20 @@ class Odom3DTracker:
             elif m["kind"] == "bowl" and big["kind"] != "bowl":
                 big["kind"], big["score"] = "bowl", max(big["score"], m["score"])
         return [m for m in meas if m["group"] != "small"] + kept
+
+    def _same_small_object(self, m, k):
+        """A small box nested in a larger one's image box is that object when they are at the same depth, or when its
+        3D centre is inside the larger one's 3D box (a glass standing in a deep bowl). A cup in front of or beside the
+        bowl is neither, and one without depth is never merged."""
+        if m["z"] is None or k["z"] is None:
+            return False
+        if abs(m["z"] - k["z"]) < self.p["small_contain_dz_m"]:
+            return True
+        return (
+            m["c"] is not None
+            and k["lo"] is not None
+            and bool(np.all(m["c"] >= k["lo"]) and np.all(m["c"] <= k["hi"]))
+        )
 
     def _on_counter(self, lo, hi, confirmed_only=False):
         """Is a table with this extent (odom) the counter under a microwave? It is when it touches a counter (surface)
@@ -784,8 +796,13 @@ class Odom3DTracker:
         self.tracks.append(tr)
 
     def _vote(self, tr, m):
+        """One detection's vote for its label. Every vote fades all of the track's votes, so old evidence wears off:
+        before, only the label voted for faded, and a bowl that once had cup votes (from a merge, or while it was
+        carried past the cups) stayed a drink cup however long it was then seen as a food container."""
         lab = KIND_LABEL[m["kind"]]
-        tr.hist[lab] = tr.hist.get(lab, 0.0) * 0.98 + m["score"] * (
+        for k in tr.hist:
+            tr.hist[k] *= 0.98
+        tr.hist[lab] = tr.hist.get(lab, 0.0) + m["score"] * (
             0.5 if m["kind"] == "tv" else 1.0
         )
 
@@ -881,8 +898,17 @@ class Odom3DTracker:
                     keep, rm = (
                         (A, B) if A.id < B.id else (B, A)
                     )  # the older id survives
+                    # a cup merged into a food container is part of it: its cup votes are not the container's
+                    small = keep.group == "small"
+                    ck, cr = (
+                        small and self._is_container(keep),
+                        small and self._is_container(rm),
+                    )
                     for k, v in rm.hist.items():
-                        keep.hist[k] = keep.hist.get(k, 0) + v
+                        if not (k == "drink cup" and ck and not cr):
+                            keep.hist[k] = keep.hist.get(k, 0) + v
+                    if cr and not ck:
+                        keep.hist.pop("drink cup", None)
                     if "food container" in (keep.label_shown, rm.label_shown):
                         # a cup on a food container is the container: it stays one unless cups clearly outvote it
                         keep.label_shown = "food container"
