@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from rammp_odom3d.core import Odom3DTracker
+from rammp_odom3d.core import Odom3DTracker, containment
 
 W, H = 640, 400
 K = np.array([[284.0, 0, 320], [0, 284.0, 200], [0, 0, 1]])
@@ -235,8 +235,9 @@ def test_counter_and_a_dining_table():
     assert desk.lo[1] > DESK[0][1] - 0.15
 
 
-def run_dets(scene, make_dets, params=None):
-    """run() for detections that are not one per object: make_dets(objs) -> dets from the rendered objects."""
+def run_dets(scene, make_dets, params=None, after=None):
+    """run() for detections that are not one per object: make_dets(objs) -> dets from the rendered objects.
+    after(tr): called after every update (to check what the tracker holds then, not only at the end)."""
     tr = Odom3DTracker(K, W, H, params)
     shown = []
     for k, t, yaw in sweep():
@@ -244,6 +245,8 @@ def run_dets(scene, make_dets, params=None):
         D, objs = render_scene(T, scene)
         if k % 3 == 0:
             tr.update(t, T, D, make_dets(objs))
+            if after is not None:
+                after(tr)
         shown.append((k, tr.render(t, T, D), objs))
     return tr, shown
 
@@ -562,13 +565,69 @@ def test_a_fridge_also_called_a_microwave_is_one_fridge():
             dict(kind="microwave", score=0.6, box=box, mask=m),
         ]
 
-    _, shown = run_dets([fridge], dets)
+    def no_microwave(tr):
+        # after every update, not only at the end: _merge would remove a confirmed microwave track later anyway, so
+        # only this shows the same-frame filter (_fridge_wins) never lets one start
+        assert not [x for x in tr.tracks if x.group == "microwave"]
+
+    _, shown = run_dets([fridge], dets, after=no_microwave)
     ids = ids_by_label(shown)
     assert (
         len(ids.get("fridge", ())) == 1
         and "microwave" not in ids
         and "table" not in ids
     )
+
+
+def test_a_microwave_detection_on_a_confirmed_fridge_starts_no_track():
+    """Once the fridge is confirmed, frames that call it only a microwave (no fridge box in that frame, so
+    _fridge_wins cannot see it) are dropped by _on_fridge: no microwave track, even an unconfirmed one, after any
+    update."""
+    fridge = BENCH_FRIDGE
+    k = [0]
+
+    def dets(objs):
+        k[0] += 1
+        if objs[0] is None:
+            return []
+        kind = "refrigerator" if k[0] <= 20 else "microwave"
+        return [dict(kind=kind, score=0.7, box=objs[0][0], mask=objs[0][1])]
+
+    def check(tr):
+        if k[0] > 20:
+            assert [x.group for x in tr.tracks if x.confirmed] == ["fridge"]
+            assert not [x for x in tr.tracks if x.group == "microwave"]
+
+    run_dets([fridge], dets, after=check)
+
+
+def test_an_unconfirmed_fridge_track_drops_no_microwave_detection():
+    """One false fridge detection over a real microwave starts an unconfirmed fridge track there; the microwave's
+    detections still reach its track (only a confirmed fridge wins)."""
+    tr, _ = run([MICROWAVE], ["microwave"])
+    (mw,) = [x for x in tr.tracks if x.group == "microwave" and x.confirmed]
+    import copy
+
+    false_fridge = copy.copy(mw)
+    false_fridge.id, tr.next_id = tr.next_id, tr.next_id + 1
+    false_fridge.group, false_fridge.hist = "fridge", {}
+    false_fridge.confirmed, false_fridge.p_exist, false_fridge.hits = False, 0.5, 1
+    t0 = 20.0
+    false_fridge.first_t = false_fridge.last_hit_t = t0
+    false_fridge.lo, false_fridge.hi = mw.lo - 0.1, mw.hi + 0.1
+    tr.tracks.append(false_fridge)
+    hits = mw.hits
+    T = T_odom_cam(0.0)
+    D, objs = render_scene(T, [MICROWAVE])
+    for n in range(3):  # within birth_window_s, so the false track is still there
+        tr.update(
+            t0 + n / 5,
+            T,
+            D,
+            [dict(kind="microwave", score=0.7, box=objs[0][0], mask=objs[0][1])],
+        )
+        assert false_fridge in tr.tracks and not false_fridge.confirmed
+    assert mw.hits == hits + 3
 
 
 def test_a_microwave_track_on_a_fridge_is_dropped():
@@ -594,6 +653,67 @@ def test_a_microwave_beside_a_fridge_stays():
     )
     ids = ids_by_label(shown)
     assert len(ids["fridge"]) == 1 and len(ids["microwave"]) == 1
+
+
+def test_a_microwave_on_a_counter_in_front_of_a_fridge_stays():
+    """The microwave's image box is inside the fridge's behind it, but nearer: it is a microwave, and its counter stays."""
+    fridge = (np.array([2.6, -1.0, 0.0]), np.array([3.0, 0.5, 1.7]))
+    tr, shown = run(
+        [fridge, TABLE, MICROWAVE], ["refrigerator", "dining table", "microwave"]
+    )
+    # the case: the microwave's box mostly inside the fridge's in the image
+    D, objs = render_scene(T_odom_cam(0.0), [fridge, TABLE, MICROWAVE])
+    assert containment(objs[2][0], objs[0][0]) > tr.p["fridge_wins_contain"]
+    ids = ids_by_label(shown)
+    assert len(ids["fridge"]) == 1 and len(ids["microwave"]) == 1
+    assert [x for x in tr.tracks if x.surface is not None]  # its counter
+
+
+def test_a_microwave_on_top_of_a_fridge_stays():
+    """A microwave standing on a fridge: inside its footprint, but above it, so not the fridge."""
+    on_top = (np.array([2.05, 0.35, 0.9]), np.array([2.4, 0.75, 1.2]))
+    tr, shown = run([FRIDGE, on_top], ["refrigerator", "microwave"])
+    ids = ids_by_label(shown)
+    assert len(ids["fridge"]) == 1 and len(ids["microwave"]) == 1
+    mw = next(x for x in tr.tracks if x.group == "microwave")
+    assert mw.confirmed and mw.p_exist > 0
+
+
+def test_two_microwaves_on_one_counter_grow_one_steady_counter():
+    """Each microwave's table_reach_m cut alone gave the counter a different box, and the box switched between them
+    as the two took turns regrowing it. The counter is the cells within reach of either."""
+    long_counter = (np.array([1.6, -2.5, 0.0]), np.array([2.4, 2.5, 0.75]))
+    mw2 = (MICROWAVE[0] + [0, 1.2, 0], MICROWAVE[1] + [0, 1.2, 0])
+    tr = Odom3DTracker(K, W, H, {"table_source": "under_microwave"})
+    boxes = []
+    for k, t, yaw in sweep(n=270):
+        T = T_odom_cam(yaw)
+        D, objs = render_scene(T, [long_counter, MICROWAVE, mw2])
+        if k % 3:
+            continue
+        kinds = ["dining table", "microwave", "microwave"]
+        tr.update(
+            t,
+            T,
+            D,
+            [
+                dict(kind=kinds[n], score=0.7, box=o[0], mask=o[1])
+                for n, o in enumerate(objs)
+                if o is not None
+            ],
+        )
+        mws = [x for x in tr.tracks if x.group == "microwave" and x.confirmed]
+        counters = [x for x in tr.tracks if x.surface is not None]
+        if t > 12.0:  # both confirmed, both seen through a full sweep
+            assert len(mws) == 2 and len(counters) == 1
+            boxes.append(np.round(np.r_[counters[0].lo[:2], counters[0].hi[:2]], 2))
+    boxes = np.array(boxes)
+    # it grows as the sweep shows more of the counter, but never jumps back to one microwave's cut
+    assert np.all(np.diff(boxes[:, 1]) <= 0.031) and np.all(
+        np.diff(boxes[:, 3]) >= -0.031
+    )
+    lo_y, hi_y = boxes[-1][1], boxes[-1][3]
+    assert lo_y < MICROWAVE[0][1] - 0.3 and hi_y > mw2[1][1] + 0.3
 
 
 def test_no_counter_unless_the_depth_shows_it_under_the_microwave():
