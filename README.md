@@ -21,6 +21,7 @@ the same topic with the same class names, so a sheppy profile swaps between them
 | `/perception/scene_segmenter/overlay/compressed` | `sensor_msgs/CompressedImage`                  | masks drawn on the frame, for viewing                     |
 | `/perception/object_detections_raw`              | `rammp_perception_interfaces/ObjectDetections` | the scene segmenter, when odom3d republishes it           |
 | `/perception/odom3d/markers`                     | `visualization_msgs/MarkerArray`               | odom3d's 3D boxes in `odom`, for viewing                  |
+| `/perception/table_clear`                        | `rammp_perception_interfaces/ObjectDetections` | odom3d: each table's clear part, while subscribed         |
 
 The class list (food container, drink cup, fridge, microwave, table) and the prompts and COCO classes behind each
 label are in [`object_detection/config/classes.yaml`](object_detection/config/classes.yaml).

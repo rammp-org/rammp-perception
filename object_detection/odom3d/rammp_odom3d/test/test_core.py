@@ -814,16 +814,19 @@ def Track_copy(tr, new_id):
     return c
 
 
-def _desk_tracker(scene, kinds, stripes=0.0, setup=None):
+def _desk_tracker(scene, kinds, stripes=0.0, setup=None, at=(0.0, 0.0)):
     """A tracker that has seen `scene` (a desk first) through the sweep, and the last frame's T, depth and dets.
     stripes: amplitude (m) of diagonal depth bands, as the scene camera shows on a bare table at a grazing view.
-    setup(tracker) runs before the first update."""
+    setup(tracker) runs before the first update. at: where the camera (and so the scene, given relative to it) is in
+    odom."""
     tr = Odom3DTracker(K, W, H)
     if setup:
         setup(tr)
     last = None
+    off = np.r_[at, 0.0]
+    scene = [(b[0] + off, b[1] + off, *b[2:]) for b in scene]
     for k, t, yaw in sweep():
-        T = T_odom_cam(yaw)
+        T = T_odom_cam(yaw, *at)
         D, objs = render_scene(T, scene)
         if stripes:
             v, u = np.mgrid[0:H, 0:W]
@@ -1039,10 +1042,9 @@ def test_table_clear_covers_the_turned_top_and_nothing_beside_it():
     assert np.all((np.abs(du) < 0.4 + 0.03) & (np.abs(dv) < 0.6 + 0.03))
 
 
-def test_a_far_table_seen_as_a_strip_of_top_keeps_its_detected_extent():
-    """From across the room the depth shows only a strip of a table's top (2026-12-05_110543: 0.38 m of a ~0.7 m
-    table); the box spans the detections' extent in the top's frame too, so it does not shrink to the strip."""
-    c0 = (DESK2[0][:2] + DESK2[1][:2]) / 2
+def _strip_desk(at=(0.0, 0.0)):
+    """The turned desk (a top on legs) with the support grid showing only its near 0.2 m, the camera at `at`."""
+    c0 = (DESK2[0][:2] + DESK2[1][:2]) / 2 + np.asarray(at)
 
     def strip_only(tr):
         real = tr.support.surface_at
@@ -1068,11 +1070,107 @@ def test_a_far_table_seen_as_a_strip_of_top_keeps_its_detected_extent():
 
     # a top on legs (a solid block shows mostly its front face): the detection's depth spans the top
     top = (np.r_[DESK2[0][:2], DESK_TOP - 0.04], DESK2[1], YAW30)
-    tr, _ = _desk_tracker([top], ["dining table"], setup=strip_only)
+    tr, _ = _desk_tracker([top], ["dining table"], setup=strip_only, at=at)
     (tb,) = [x for x in tr.tracks if x.group == "table" and x.confirmed]
+    return tr, tb
+
+
+def test_a_far_table_seen_as_a_strip_of_top_keeps_its_detected_extent():
+    """From across the room the depth shows only a strip of a table's top (2026-12-05_110543: 0.38 m of a ~0.7 m
+    table); the box spans the detections' extent in the top's frame too, so it does not shrink to the strip."""
+    tr, tb = _strip_desk()
     _, size, yaw = tr.box(tb)
     assert abs(np.degrees(wrap90(yaw - YAW30))) < 4
     assert min(tb.ground["uhi"] - tb.ground["ulo"]) < 0.35  # the strip
     assert (
         sorted(size[:2])[0] > 0.5
     )  # the box: well past the strip, toward the 0.8 m (0.29 m without the extent)
+
+
+def test_the_detected_extent_does_not_grow_far_from_the_odom_origin():
+    """The detections' extent is kept about a point on the table: about the odom origin, each refit's small turn of
+    the yaw moved it by the table's distance from there, and the box grew (the same desk 12 m out)."""
+    sizes = {}
+    for at in ((0.0, 0.0), (12.0, -9.0)):
+        tr, tb = _strip_desk(at)
+        sizes[at] = np.sort(tr.box(tb)[1][:2])
+    assert np.all(np.abs(sizes[(12.0, -9.0)] - sizes[(0.0, 0.0)]) < 0.05), sizes
+
+
+def test_a_table_near_45_degrees_keeps_its_yaw_and_size():
+    """Refits either side of 45 deg: wrapped into [-45, 45) each time, the yaw flipped by 90 deg, and the kept
+    detected extent (in the old frame) made the box ~3 m."""
+    tr = Odom3DTracker(K, W, H)
+    old = np.radians(44.0)
+    cells = np.array(
+        [[x, y] for x in np.arange(-0.6, 0.6, 0.03) for y in np.arange(-0.4, 0.4, 0.03)]
+    )
+    a = np.radians(
+        46
+    )  # the rectangle turned 46 deg: the fit reads -44 deg, the same rectangle
+    turned = cells @ np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]]).T
+    new = tr._refit_yaw(
+        old, turned
+    )  # the fit says -44 deg (= 46 deg); the yaw moves half way: 45 deg, not -45
+    assert np.degrees(new) == pytest.approx(45.0, abs=0.6)
+    desk45 = (DESK2[0], DESK2[1], np.radians(45))
+    tr, _ = _desk_tracker([desk45], ["dining table"])
+    (tb,) = [x for x in tr.tracks if x.group == "table" and x.confirmed]
+    assert sorted(np.round(tr.box(tb)[1][:2], 1)) == pytest.approx([0.8, 1.2], abs=0.11)
+
+
+def test_main_blob_joins_what_the_support_grid_joins():
+    """A top with 1-cell gaps (a parked camera's) is one table, as the support grid joined it; a stool 3 cells away
+    is not."""
+    from rammp_odom3d.core import main_blob
+
+    res = 0.03
+    top = (
+        np.array([[i, j] for i in range(30) for j in range(20) if i % 5 != 4]) * res
+        + res / 2
+    )  # a gap every 5 cells
+    assert len(main_blob(top, res, bridge=2)) == len(top)
+    stool = (
+        np.array([[i, j] for i in range(33, 36) for j in range(3)]) * res + res / 2
+    )  # 3 empty cells between
+    assert len(main_blob(np.vstack([top, stool]), res, bridge=2)) == len(top)
+
+
+def test_an_object_on_a_table_is_axis_aligned_until_measured_along_it():
+    """An object on a turned table whose size along the table's axes is not measured yet (only seen cut by the image
+    side) keeps its axis-aligned size and yaw 0: never the odom-axis size turned by the table's yaw."""
+    tr, _ = _desk_tracker([DESK30, CUP30], ["dining table", "cup"])
+    (cup,) = [x for x in tr.tracks if x.group == "small" and x.confirmed]
+    cup.osize = None
+    c, size, yaw = tr.box(cup)
+    assert yaw == 0.0 and np.allclose(size, cup.size)
+
+
+def test_a_strip_of_an_object_at_the_image_side_is_no_miss():
+    """With a third of the microwave left at the image side and no detection, it is shown, and the missed detections
+    do not wear it out: only an object mostly in view counts a miss."""
+    tr = Odom3DTracker(K, W, H)
+    yaws = [0.0] * 45 + list(np.linspace(0.0, 0.55, 15)) + [0.55] * 60
+    for k, yaw in enumerate(yaws):
+        t = k / 15.0
+        T = T_odom_cam(yaw, x=1.0)
+        D, objs = render_scene(T, [MICROWAVE])
+        dets = [
+            dict(kind="microwave", score=0.8, box=o[0], mask=o[1])
+            for o in objs
+            if o is not None
+        ]
+        if k % 3 == 0:
+            tr.update(t, T, D, dets if k < 60 else [])  # not detected once cut
+    (mw,) = [x for x in tr.tracks if x.group == "microwave"]
+    assert mw.p_exist >= 0.8
+    assert any(o["label"] == "microwave" for o in tr.render(t, T, D))
+
+
+def test_table_clear_skips_a_table_render_hides():
+    """A confirmed table whose p_exist fell below show_p (not shown) gets no masks."""
+    tr, (T, D, dets, objs) = _desk_tracker([DESK2], ["dining table"])
+    (tb,) = [x for x in tr.tracks if x.group == "table" and x.confirmed]
+    assert tr.table_clear(T, D, dets)
+    tb.p_exist = tr.p["show_p"] / 2
+    assert not tr.table_clear(T, D, dets)

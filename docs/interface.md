@@ -248,13 +248,14 @@ standing apart from the bowl keeps its own track and label.
 
 **The clear part of each table** is published on `/perception/table_clear` (`ObjectDetections`), once per detection
 frame and only while something subscribes. Its header is the detection frame's, so the depth frame with the same
-stamp goes with it. Per confirmed table it has two objects with the table's box (`pose`/`size`, turned as on
+stamp goes with it. Per table odom3d shows (confirmed, `p_exist` at least `show_p`) it has two objects with the table's box (`pose`/`size`, turned as on
 `/perception/object_detections`):
 
 - `table` (`table_<id>`): its mask is the part of the top that is not clear;
 - `table clear` (`table_<id>_clear`): its mask is the clear part.
 
-The whole visible top is the union of the two masks. A pixel is on the top when its depth point is inside the table's
+The whole visible top is the union of the two masks. A part with no pixels is `STATE_OCCLUDED` with a zero box, and
+with no mask at all `label_image` is 0x0. A pixel is on the top when its depth point is inside the table's
 footprint (the counter's surface cells, another table's turned box), faces up (`clear_min_up`), and is within a tolerance of the top's height that grows with range
 (`clear_tol_m`, `clear_tol_growth`, at most `clear_tol_max_m`): on a bare table the scene camera's depth bands by
 ±3 cm at 1 m. It is clear when it is at least `clear_margin_m` from anything on the table: the mask of a small-object or
@@ -309,6 +310,7 @@ object went from 1.0 to 1.4–2.2 on the flatbot bags.
 | ---------------------------- | ---------------------------------------------- | --------------------------------------------------------------- |
 | `output_topic`               | `rammp_perception_interfaces/ObjectDetections` | published: tracked objects, every camera frame                  |
 | `/perception/odom3d/markers` | `visualization_msgs/MarkerArray`               | published: tracked 3D boxes in `odom_frame`                     |
+| `/perception/table_clear`    | `rammp_perception_interfaces/ObjectDetections` | published: each table's top and clear part, while subscribed    |
 | `detections_topic`           | `rammp_perception_interfaces/ObjectDetections` | subscribed; masks from `label_image` when present, else the box |
 | `depth_topic`                | `sensor_msgs/Image`                            | subscribed; `16UC1` (mm) or `32FC1` (m), registered to color    |
 | `camera_info_topic`          | `sensor_msgs/CameraInfo`                       | subscribed; the color camera's, one output message each         |

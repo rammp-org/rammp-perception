@@ -254,14 +254,18 @@ def rect_fit(xy, trim=0.01):
     return float(wrap90(best(a + np.radians(np.arange(-1.0, 1.01, 0.1)))))
 
 
-def main_blob(cells, res):
-    """The largest 8-connected group of grid cells (N, 2 cell centres): a stool top at the table's height beside it is
-    not the table."""
+def main_blob(cells, res, bridge=2):
+    """The largest group of grid cells (N, 2 cell centres), joined across gaps up to bridge - 1 cells wide as the
+    support grid joins them (a parked camera's top has such gaps): a stool top beside the table at its height is not
+    the table."""
     ij = np.floor(cells / res).astype(np.int64)
     ij -= ij.min(0)
     G = np.zeros(ij.max(0) + 1, bool)
     G[ij[:, 0], ij[:, 1]] = True
-    lab, n = label(G, structure=np.ones((3, 3), bool))
+    r = max(int(bridge) - 1, 0)
+    # a gap of r cells closes when each side grows by ceil(r / 2)
+    J = binary_dilation(G, np.ones((2 * ((r + 1) // 2) + 1,) * 2, bool)) if r else G
+    lab, n = label(J, structure=np.ones((3, 3), bool))
     if n <= 1:
         return cells
     k = lab[ij[:, 0], ij[:, 1]]
@@ -526,16 +530,17 @@ class Odom3DTracker:
         )
 
     def _visibility(self, tr, T_co, depth_mm):
-        """(unclipped box, in_view, occluded, depth)."""
+        """(unclipped box, in_view, occluded, depth, mostly): in_view = shown (most of the box in the image, or 2 % of the
+        image); mostly = most of it in the image, so a missed detection counts against the track."""
         if getattr(tr, "surface", None) is not None:
             box, z, occ = self._project_surface(tr, T_co, depth_mm)
             if box is None:
-                return None, False, False, None
+                return None, False, False, None, False
             in_view = 0.2 < z < self.p["max_range_m"] and _area(box) > 100
-            return box, in_view, occ, z
+            return box, in_view, occ, z, in_view
         box, z = self._project_bb(tr.bb, T_co)
         if box is None:
-            return None, False, False, None
+            return None, False, False, None, False
         cb = self._clip(box)
         area, carea = _area(box), _area(cb)
         frac = carea / area if area > 0 else 0
@@ -552,7 +557,7 @@ class Odom3DTracker:
             v = v[v > 0]
             if len(v) > 10:
                 occluded = (v / 1000.0 < z - 0.35).mean() > 0.6
-        return box, in_view, occluded, z
+        return box, in_view, occluded, z, in_view and frac > 0.5
 
     # ------------------------------------------------------------ update
     def update(self, t, T_odom_cam, depth_mm, dets):
@@ -658,8 +663,10 @@ class Odom3DTracker:
                 continue
             if tr.surface is not None:
                 continue  # kept by its microwave and the depth, not by detections
-            _, in_view, occ, _ = vis[tr.id]
-            if in_view and not occ:
+            _, in_view, occ, _, mostly = vis[tr.id]
+            if (
+                mostly and not occ
+            ):  # a strip at the image side is shown, but a miss there is no evidence
                 tr.p_exist *= p["decay"][tr.group]
 
         # births
@@ -765,7 +772,7 @@ class Odom3DTracker:
             tr.lo, tr.hi = lo, hi
             # its box: the rectangle round its cells, turned as they lie
             h = self.support.p["res"] / 2
-            blob = main_blob(s["cells"], 2 * h)
+            blob = main_blob(s["cells"], 2 * h, self.support.p["bridge"])
             tr.yaw = self._refit_yaw(tr.yaw, blob)
             ulo, uhi = rect_extent(blob, tr.yaw, p["rect_trim"])
             ulo, uhi = ulo - h, uhi + h
@@ -862,7 +869,7 @@ class Odom3DTracker:
                 if s is not None and s["area"] >= p["table_min_area_m2"]:
                     old = tr.ground["yaw"] if tr.ground is not None else None
                     h = self.support.p["res"] / 2
-                    blob = main_blob(s["cells"], 2 * h)
+                    blob = main_blob(s["cells"], 2 * h, self.support.p["bridge"])
                     yaw = self._refit_yaw(old, blob)
                     ulo, uhi = rect_extent(blob, yaw, p["rect_trim"])
                     tr.ground = dict(
@@ -900,8 +907,14 @@ class Odom3DTracker:
                 tr.yaw = g["yaw"]
                 ulo, uhi = g["ulo"], g["uhi"]
                 e = g.get("ext")
-                if e is not None and abs(wrap90(e["yaw"] - tr.yaw)) < np.radians(5):
-                    ulo, uhi = np.minimum(ulo, e["lo"]), np.maximum(uhi, e["hi"])
+                if e is not None and abs(e["yaw"] - tr.yaw) < np.radians(5):
+                    off = to_yaw_frame(e["c"][None], tr.yaw)[
+                        0
+                    ]  # its anchor, in the top's frame
+                    ulo, uhi = (
+                        np.minimum(ulo, off + e["lo"]),
+                        np.maximum(uhi, off + e["hi"]),
+                    )
                 tr.c = np.r_[rot_z(tr.yaw)[:2, :2] @ ((ulo + uhi) / 2), top / 2]
                 tr.size = np.maximum(np.r_[uhi - ulo, top], 0.03)
             else:
@@ -915,7 +928,8 @@ class Odom3DTracker:
         new = rect_fit(cells, self.p["rect_trim"])
         if old is None:
             return new
-        return float(wrap90(old + self.p["yaw_alpha"] * wrap90(new - old)))
+        # not wrapped again: near 45 deg that flipped the yaw by 90 deg, and the box with it
+        return float(old + self.p["yaw_alpha"] * wrap90(new - old))
 
     def _align_to_tables(self):
         """An object standing on a table (its bottom near the top, its centre over the footprint) takes the table's yaw;
@@ -957,8 +971,12 @@ class Odom3DTracker:
     def box(self, tr):
         """A track's 3D box in odom: (centre, size along its own axes, yaw about z). An object on a table is turned and
         sized along the table's axes; anything else is as before, axis-aligned."""
-        if tr.group == "table" or tr.osize is None or tr.on_table is None:
+        if tr.group == "table":
             return tr.c, tr.size, (tr.yaw or 0.0)
+        if (
+            tr.osize is None or tr.on_table is None
+        ):  # not measured along the table's axes (yet): axis-aligned
+            return tr.c, tr.size, 0.0
         return tr.c, tr.osize, tr.yaw
 
     def _fridge_wins(self, meas):
@@ -1173,12 +1191,18 @@ class Odom3DTracker:
                 )
             g = tr.ground
             if tr.group == "table" and g is not None and m.get("pts") is not None:
-                # a detector table's footprint in its top's frame, grown and shrunk like lo/hi above
-                ulo, uhi = rect_extent(m["pts"][:, :2], g["yaw"], 0.08)
-                e = g.get("ext")
-                if e is None or abs(wrap90(e["yaw"] - g["yaw"])) >= np.radians(5):
-                    g["ext"] = dict(yaw=g["yaw"], lo=ulo, hi=uhi)
+                # a detector table's footprint in its top's frame, about a point on the table (about the odom origin,
+                # a small turn of the yaw moved it by the table's distance from there), grown and shrunk like lo/hi
+                xy, e = m["pts"][:, :2], g.get("ext")
+                if e is None or abs(e["yaw"] - g["yaw"]) >= np.radians(5):
+                    c0 = xy.mean(0)
+                    ulo, uhi = rect_extent(xy - c0, g["yaw"], 0.08)
+                    g["ext"] = dict(yaw=g["yaw"], c=c0, lo=ulo, hi=uhi)
                 else:
+                    e["yaw"] = g[
+                        "yaw"
+                    ]  # a small turn: the same rectangle about the same point, turned with the top
+                    ulo, uhi = rect_extent(xy - e["c"], e["yaw"], 0.08)
                     for arr, new, outward in (
                         (e["lo"], ulo, ulo < e["lo"]),
                         (e["hi"], uhi, uhi > e["hi"]),
@@ -1186,7 +1210,6 @@ class Odom3DTracker:
                         arr += np.where(outward, 0.1 if m["partial"] else 0.3, 0.03) * (
                             new - arr
                         )
-                    e["yaw"] = g["yaw"]
             z = m["z"]
         else:
             z = float(transform(T_co, tr.c[None])[0, 2])
@@ -1334,7 +1357,7 @@ class Odom3DTracker:
 
     # ------------------------------------------------------------ the tables' clear part
     def table_clear(self, T_odom_cam, depth_mm, dets=()):
-        """Which part of each confirmed table's top is clear, in this depth frame: a list of dict(tid, top, clear,
+        """Which part of each shown table's top (confirmed, p_exist >= show_p) is clear, in this depth frame: a list of dict(tid, top, clear,
         pos_odom, size, yaw) with `top` and `clear` HxW bool masks (clear is part of top). `top`: depth points on the top
         (inside its footprint, within the range-dependent tolerance of its height); `clear`: those at least
         clear_margin_m from anything on it -- a detection's mask (dets as for update()), a tracked object's box, or a
@@ -1342,10 +1365,13 @@ class Odom3DTracker:
         p = self.p
         if depth_mm is None:
             return []
-        tables = [
+        tables = [  # the tables render() shows
             tr
             for tr in self.tracks
-            if tr.group == "table" and tr.confirmed and tr.lo is not None
+            if tr.group == "table"
+            and tr.confirmed
+            and tr.p_exist >= p["show_p"]
+            and tr.lo is not None
         ]
         if not tables:
             return []
@@ -1528,7 +1554,7 @@ class Odom3DTracker:
         for tr in self.tracks:
             if not tr.confirmed or tr.p_exist < self.p["show_p"]:
                 continue
-            box, in_view, occ, _ = self._visibility(tr, T_co, depth_mm)
+            box, in_view, occ, _, _ = self._visibility(tr, T_co, depth_mm)
             c, size, yaw = self.box(tr)
             if box is None or not in_view:
                 if include_out_of_view:

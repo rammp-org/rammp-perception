@@ -23,9 +23,10 @@ box's yaw (a table's from its top, an object on a table's from that table), size
 label_image is empty (masks are not re-projected).
 
 table_clear_topic (ObjectDetections, header = the detection frame's, so its depth frame has the same stamp): per
-confirmed table two objects sharing its pose/size (its turned box, as on output_topic): "table" (instance table_<id>), its mask the top's pixels that are
-not clear, and "table clear" (instance table_<id>_clear), its mask the clear pixels. The whole visible top is the union
-of the two masks; box = the mask's bounding box. See core.Odom3DTracker.table_clear.
+shown table two objects sharing its pose/size (its turned box, as on output_topic): "table" (instance table_<id>), its
+mask the top's pixels that are not clear, and "table clear" (instance table_<id>_clear), its mask the clear pixels. The
+whole visible top is the union of the two masks; box = the mask's bounding box. A part with no pixels is STATE_OCCLUDED
+with a zero box; with no mask at all label_image is 0x0. See core.Odom3DTracker.table_clear.
 
 Pose source: TF odom_frame <- camera optical frame at each stamp. If the TF tree has no base->camera link (the
 flatbot bags), set camera_extrinsic = [x, y, z, qx, qy, qz, qw] of the optical frame in base_frame (from
@@ -37,6 +38,7 @@ classes.yaml labels, plus "tv" which may only ever confirm a fridge-shaped objec
 
 from __future__ import annotations
 
+import array
 import collections
 import functools
 import threading
@@ -197,8 +199,9 @@ def table_clear_msg(header, tables, T_odom_cam, shape) -> ObjectDetections:
                 ]
                 d.mask_id = mid
                 labels[mask] = mid
-            else:
+            else:  # nothing of this part in view (a bare table has no "table" part): a zero box means not visible
                 d.box, d.mask_id = [0.0] * 4, 0
+                d.state = DetectedObject.STATE_OCCLUDED
             d.has_pose = True
             d.pose.position = Point(x=float(c[0]), y=float(c[1]), z=float(c[2]))
             (
@@ -211,6 +214,8 @@ def table_clear_msg(header, tables, T_odom_cam, shape) -> ObjectDetections:
                 x=float(tb["size"][0]), y=float(tb["size"][1]), z=float(tb["size"][2])
             )
             out.objects.append(d)
+    if not labels.any():
+        return out  # no mask: label_image stays 0x0, as the message allows (not 512 KB of zeros per frame)
     li = out.label_image
     li.header = header
     li.height, li.width, li.encoding, li.is_bigendian, li.step = (
@@ -220,7 +225,8 @@ def table_clear_msg(header, tables, T_odom_cam, shape) -> ObjectDetections:
         0,
         2 * W,
     )
-    li.data = labels.tobytes()
+    # an array: assigning bytes runs Humble's per-byte checks (26 ms a message, against 0.1 ms)
+    li.data = array.array("B", labels.tobytes())
     return out
 
 
@@ -426,13 +432,15 @@ class Odom3dNode(Node):
             dets.append(dict(kind=kind, score=float(o.score), box=box, mask=mask))
         with self.lock:
             self.tracker.update(t, T, D, dets)
-            clear = (
-                self.tracker.table_clear(T, D, dets)
-                if self.clear_pub is not None
-                and self.clear_pub.get_subscription_count() > 0
-                and D is not None
-                else None
-            )
+        # outside the lock, so the camera-rate render does not wait on it: only this thread changes the tracks, and
+        # table_clear only reads them
+        clear = (
+            self.tracker.table_clear(T, D, dets)
+            if self.clear_pub is not None
+            and self.clear_pub.get_subscription_count() > 0
+            and D is not None
+            else None
+        )
         self.stats["upd"].append(time.perf_counter() - t0)
         self.stats["det_msgs"] += 1
         if clear is not None:
