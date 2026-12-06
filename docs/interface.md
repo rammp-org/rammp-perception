@@ -243,6 +243,20 @@ cup track within 10 cm (`small_merge_m`) of a food container in the floor plane,
 merged into it without its cup votes, and stays a food container unless cups clearly outvote it. Every vote fades all of a track's votes, so a label from old evidence wears off. A cup
 standing apart from the bowl keeps its own track and label.
 
+**The clear part of each table** is published on `/perception/table_clear` (`ObjectDetections`), once per detection
+frame and only while something subscribes. Its header is the detection frame's, so the depth frame with the same
+stamp goes with it. Per confirmed table it has two objects with the table's box (`pose`/`size`):
+
+- `table` (`table_<id>`): its mask is the part of the top that is not clear;
+- `table clear` (`table_<id>_clear`): its mask is the clear part.
+
+The whole visible top is the union of the two masks. A pixel is on the top when its depth point is inside the table's
+footprint, faces up (`clear_min_up`), and is within a tolerance of the top's height that grows with range
+(`clear_tol_m`, `clear_tol_growth`, at most `clear_tol_max_m`): on a bare table the scene camera's depth bands by
+±3 cm at 1 m. It is clear when it is at least `clear_margin_m` from anything on the table: a detected object's mask,
+a tracked object's box, or a point clearly taller than the depth noise (`clear_obstacle_m`, or 1.5× the tolerance).
+Pixels without depth are in neither mask. Consumers add their own footprint and edge margins.
+
 ### Wiring
 
 The segmenter runs with `classes_file: /etc/rammp/perception/classes_tracking.yaml` (the same labels with
@@ -293,6 +307,7 @@ object went from 1.0 to 1.4–2.2 on the flatbot bags.
 | `camera_info_topic`   | `/scene_camera/color/camera_info`    | the color camera's intrinsics                                                |
 | `output_topic`        | `/perception/object_detections`      | where to publish                                                             |
 | `markers_topic`       | `/perception/odom3d/markers`         | where to publish the 3D boxes                                                |
+| `table_clear_topic`   | `/perception/table_clear`            | where to publish the tables' clear part ("" = off)                           |
 | `odom_frame`          | `odom`                               | the world-fixed frame objects are tracked in                                 |
 | `base_frame`          | `base_link`                          | the robot frame `camera_extrinsic` is given in                               |
 | `camera_extrinsic`    | unset                                | `[x, y, z, qx, qy, qz, qw]` of the optical frame in `base_frame`; unset = TF |

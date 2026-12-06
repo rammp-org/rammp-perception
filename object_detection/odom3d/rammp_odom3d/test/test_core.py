@@ -655,6 +655,73 @@ def Track_copy(tr, new_id):
     return c
 
 
+def _desk_tracker(scene, kinds, stripes=0.0):
+    """A tracker that has seen `scene` (a desk first) through the sweep, and the last frame's T, depth and dets.
+    stripes: amplitude (m) of diagonal depth bands, as the scene camera shows on a bare table at a grazing view."""
+    tr = Odom3DTracker(K, W, H)
+    last = None
+    for k, t, yaw in sweep():
+        T = T_odom_cam(yaw)
+        D, objs = render_scene(T, scene)
+        if stripes:
+            v, u = np.mgrid[0:H, 0:W]
+            band = stripes * np.sin((u + 2 * v) / 9.0)
+            D = np.where(D > 0, D * (1 + band / np.maximum(D / 1000.0, 0.1)), 0).astype(
+                np.uint16
+            )
+        dets = [
+            dict(kind=kinds[n], score=0.7, box=o[0], mask=o[1])
+            for n, o in enumerate(objs)
+            if o is not None
+        ]
+        if k % 3 == 0:
+            tr.update(t, T, D, dets)
+        last = (T, D, dets, objs)
+    return tr, last
+
+
+def test_table_clear_is_the_empty_top_despite_depth_stripes():
+    """An empty desk seen through +-2.5 cm depth bands: almost all of its seen top is clear (a fixed 1.5 cm cut called
+    much of it an obstacle)."""
+    tr, (T, D, dets, objs) = _desk_tracker([DESK2], ["dining table"], stripes=0.025)
+    (tb,) = tr.table_clear(T, D, dets)
+    assert tb["top"].sum() > 2000
+    assert tb["clear"].sum() > 0.9 * tb["top"].sum()
+
+
+def test_table_clear_leaves_out_what_stands_on_it():
+    tr, (T, D, dets, objs) = _desk_tracker([DESK2, BOWL], ["dining table", "bowl"])
+    (tb,) = tr.table_clear(T, D, dets)
+    bowl_px = objs[1][1]
+    assert not (tb["clear"] & bowl_px).any() and not (tb["top"] & bowl_px).any()
+    assert tb["clear"].sum() > 0.8 * tb["top"].sum()  # the rest of the top is clear
+    # no clear point within clear_margin_m (less a grid cell) of the bowl's visible surface, in the floor plane
+    from rammp_odom3d.core import transform
+
+    v, u = np.mgrid[0:H, 0:W]
+    z = D / 1000.0
+    P = transform(
+        T,
+        np.stack(
+            [(u - K[0, 2]) * z / K[0, 0], (v - K[1, 2]) * z / K[1, 1], z], -1
+        ).reshape(-1, 3),
+    )
+    P = P.reshape(H, W, 3)
+    bowl_xy, clear_xy = P[bowl_px][:, :2], P[tb["clear"]][:, :2]
+    d = np.min(
+        np.linalg.norm(clear_xy[:, None, :] - bowl_xy[None, ::4, :], axis=2), axis=1
+    )
+    assert d.min() >= tr.p["clear_margin_m"] - tr.p["clear_cell_m"]
+
+
+def test_table_clear_has_no_pixel_without_depth():
+    tr, (T, D, dets, objs) = _desk_tracker([DESK2], ["dining table"])
+    D = D.copy()
+    D[200:260, 250:350] = 0
+    (tb,) = tr.table_clear(T, D, dets)
+    assert not tb["top"][200:260, 250:350].any()
+
+
 def test_cut_box_near_a_known_microwave_starts_no_second_one():
     # close up, a box cut by the image side lifts to a biased centre that can miss the track's gate
     # (bag 2026-12-05_113842: 0.67 m off, a second microwave). It is that microwave seen in part.
