@@ -120,6 +120,37 @@ def test_boxes_follow_camera_between_detections():
     assert np.median(ious) > 0.8
 
 
+def test_an_object_half_out_of_the_image_is_still_shown():
+    """Seen whole, then with the camera turned until about a third of it is left at the image side: the microwave,
+    still detected, stays shown while a fair part of it (2 % of the image) is in view. Hidden whenever over half its
+    remembered box was out, it vanished at the image edge on the Dec 4-5 bags though detected at 0.6-0.94
+    (2026-12-04_175006: shown in 77 % of such frames)."""
+    tr = Odom3DTracker(K, W, H)
+    yaws = [0.0] * 45 + list(np.linspace(0.0, 0.55, 15)) + [0.55] * 30
+    cut = shown = 0
+    for k, yaw in enumerate(yaws):
+        t = k / 15.0
+        T = T_odom_cam(yaw, x=1.0)
+        D, objs = render_scene(T, [MICROWAVE])
+        dets = [
+            dict(kind="microwave", score=0.8, box=o[0], mask=o[1])
+            for o in objs
+            if o is not None
+        ]
+        if k % 3 == 0:
+            tr.update(t, T, D, dets)
+        if k < 60 or not dets:
+            continue
+        b = dets[0]["box"]
+        assert (
+            b[2] >= W - 5 and (b[2] - b[0]) * (b[3] - b[1]) > 0.02 * W * H
+        )  # the case: cut, a fair part in view
+        cut += 1
+        shown += any(o["label"] == "microwave" for o in tr.render(t, T, D))
+    assert cut == 30
+    assert shown == cut, f"shown in {shown} of {cut} frames"
+
+
 def test_id_survives_detection_gap_and_leaving_view():
     # no detections for 2 s in the middle; the object also leaves the view at the sweep extremes
     _, shown = run([MICROWAVE], ["microwave"], drop=set(range(45, 75)))

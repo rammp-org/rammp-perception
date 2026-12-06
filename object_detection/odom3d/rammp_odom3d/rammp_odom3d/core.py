@@ -539,8 +539,9 @@ class Odom3DTracker:
         cb = self._clip(box)
         area, carea = _area(box), _area(cb)
         frac = carea / area if area > 0 else 0
+        # in view: most of the box, or a fair part of the image (an object half out of the side is still there)
         in_view = (
-            (frac > 0.5 or carea > 0.25 * self.W * self.H)
+            (frac > 0.5 or carea > 0.02 * self.W * self.H)
             and 0.2 < z < self.p["max_range_m"]
             and carea > 100
         )
