@@ -248,16 +248,18 @@ standing apart from the bowl keeps its own track and label.
 
 **The clear part of each table** is published on `/perception/table_clear` (`ObjectDetections`), once per detection
 frame and only while something subscribes. Its header is the detection frame's, so the depth frame with the same
-stamp goes with it. Per confirmed table it has two objects with the table's box (`pose`/`size`):
+stamp goes with it. Per confirmed table it has two objects with the table's box (`pose`/`size`, turned as on
+`/perception/object_detections`):
 
 - `table` (`table_<id>`): its mask is the part of the top that is not clear;
 - `table clear` (`table_<id>_clear`): its mask is the clear part.
 
 The whole visible top is the union of the two masks. A pixel is on the top when its depth point is inside the table's
-footprint, faces up (`clear_min_up`), and is within a tolerance of the top's height that grows with range
+footprint (the counter's surface cells, another table's turned box), faces up (`clear_min_up`), and is within a tolerance of the top's height that grows with range
 (`clear_tol_m`, `clear_tol_growth`, at most `clear_tol_max_m`): on a bare table the scene camera's depth bands by
-±3 cm at 1 m. It is clear when it is at least `clear_margin_m` from anything on the table: a detected object's mask,
-a tracked object's box, or a point clearly taller than the depth noise (`clear_obstacle_m`, or 1.5× the tolerance).
+±3 cm at 1 m. It is clear when it is at least `clear_margin_m` from anything on the table: the mask of a small-object or
+microwave detection at a score that could start a track (a weak whole-image mask once hid the counter), a tracked
+object's turned box, or a point clearly taller than the depth noise (`clear_obstacle_m`, or 1.5× the tolerance).
 Pixels without depth are in neither mask. Consumers add their own footprint and edge margins.
 
 ### Wiring
@@ -282,8 +284,19 @@ Its output is the segmenter's message with these differences:
 - `instance_id` is `<label>_<track id>` and stable for the whole run;
 - `state` is `STATE_VISIBLE` with the re-projected box, or `STATE_OCCLUDED` with a zero box for an object in view
   behind something (and, with `publish_out_of_view`, for one out of view);
-- `has_pose` is true: `pose` and `size` are the object's gravity-aligned 3D box in the camera's optical frame;
+- `has_pose` is true: `pose` and `size` are the object's 3D box in the camera's optical frame, gravity-aligned and
+  turned about the vertical by a yaw, `size` along the box's own axes (see below);
 - masks are not re-projected: `mask_id` is 0 and `label_image` is empty.
+
+**Turned boxes.** A table's box is turned as its top lies: the smallest rectangle round its top's cells in the depth
+(the largest connected patch, so a stool top beside it at the same height does not turn it; `rect_trim` of the cells
+cut off each side), refit every `table_period_s`, its yaw moved `yaw_alpha` of the way each time. A table across the
+room shows only a strip of its top in the depth, so its box also spans its detections' extent in that frame. An object
+standing on a table (its bottom within `on_table_m` of the top, its centre over the footprint) takes the table's yaw,
+and its size is measured along the table's axes; anything else has yaw 0. Axis-aligned, a 0.8 × 1.6 m table turned
+52° from odom's axes had a 1.44 × 1.65 m box. The image box (`box`) is still the last detection's, carried as a card
+at the object's depth: on the Dec 4–5 bags it matched the next detection better than the 3D box projected (median IoU
+0.98 against 0.89), since the depth sees only an object's front.
 
 It needs depth registered to the color frame, the color camera's intrinsics, and TF `odom_frame` ← camera at image
 stamps. If the TF tree has no `base_frame` → camera link, set `camera_extrinsic` and only `odom_frame` ←
@@ -341,6 +354,15 @@ object went from 1.0 to 1.4–2.2 on the flatbot bags.
 | `small_contain_dz_m`  | `0.05`         | if also within this depth of it (a cup in front of a bowl stays a cup)        |
 | `small_merge_m`       | `0.10`         | a small track this close to a food container (or half its size) is part of it |
 | `cut_birth_hits`      | `6`            | detections an object started from a box cut by the image side needs (else 3)  |
+| `rect_trim`           | `0.01`         | a table's rectangle: this fraction of its top's cells cut off each side       |
+| `yaw_alpha`           | `0.5`          | each refit moves a table's yaw this far toward the new one                    |
+| `on_table_m`          | `0.10`         | an object whose bottom is this close to a table's top stands on it            |
+| `draw_trim`           | `0.02`         | an object on a table: its size is its points' extent, this fraction cut off   |
+| `clear_tol_m`         | `0.012`        | table_clear: a point is on the top within this near the camera ...            |
+| `clear_tol_growth`    | `0.1`          | ... plus this × (range − `clear_tol_from_m`)², at most `clear_tol_max_m`      |
+| `clear_min_up`        | `0.8`          | table_clear: a top point's normal is at least this vertical                   |
+| `clear_obstacle_m`    | `0.04`         | table_clear: a point this far above the top is something on it                |
+| `clear_margin_m`      | `0.02`         | table_clear: clear = at least this far from anything on the top               |
 | `support`             | `{}`           | overrides of `rammp_odom3d.support.SUPPORT_DEFAULTS` (grid, sampling, fading) |
 
 Measured on the flatbot bags (2026-11-10, two runs of about 50 s, RF-DETR-Seg S at 5 Hz): 1 id per object and 0 id
