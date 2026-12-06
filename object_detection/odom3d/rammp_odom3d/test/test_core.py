@@ -543,6 +543,118 @@ def test_a_glass_in_a_deep_bowl_is_the_food_container():
     assert sorted(m["kind"] for m in out) == ["bowl", "cup"]
 
 
+# the bench fridge: 0.64 m tall on ~0.4 m mats, a plausible microwave too (rammp-perception core._plausible)
+BENCH_FRIDGE = (np.array([2.0, 0.3, 0.4]), np.array([2.4, 0.75, 1.04]))
+
+
+def test_a_fridge_also_called_a_microwave_is_one_fridge():
+    """The detector calls the black fridge a microwave in some frames, alone or beside its fridge box (snorlax,
+    2026-12-05: microwave_6748 on fridge_6620's box, and a counter grown under it). The fridge wins: no microwave and no
+    table there."""
+    fridge = BENCH_FRIDGE
+
+    def dets(objs):
+        if objs[0] is None:
+            return []
+        box, m = objs[0]
+        return [
+            dict(kind="refrigerator", score=0.7, box=box, mask=m),
+            dict(kind="microwave", score=0.6, box=box, mask=m),
+        ]
+
+    _, shown = run_dets([fridge], dets)
+    ids = ids_by_label(shown)
+    assert (
+        len(ids.get("fridge", ())) == 1
+        and "microwave" not in ids
+        and "table" not in ids
+    )
+
+
+def test_a_microwave_track_on_a_fridge_is_dropped():
+    """Frames that call the fridge only a microwave start a microwave track before the fridge is confirmed; once the
+    fridge is, the microwave track on it goes."""
+    fridge = BENCH_FRIDGE
+    k = [0]
+
+    def dets(objs):
+        k[0] += 1
+        if objs[0] is None:
+            return []
+        kind = "microwave" if k[0] <= 6 else "refrigerator"
+        return [dict(kind=kind, score=0.7, box=objs[0][0], mask=objs[0][1])]
+
+    tr, _ = run_dets([fridge], dets)
+    assert [x.group for x in tr.tracks if x.confirmed] == ["fridge"]
+
+
+def test_a_microwave_beside_a_fridge_stays():
+    tr, shown = run(
+        [FRIDGE, MICROWAVE, TABLE], ["refrigerator", "microwave", "dining table"]
+    )
+    ids = ids_by_label(shown)
+    assert len(ids["fridge"]) == 1 and len(ids["microwave"]) == 1
+
+
+def test_no_counter_unless_the_depth_shows_it_under_the_microwave():
+    """A microwave in a wall (an oven) with a desk 15 cm in front at its bottom's height: the desk does not reach the
+    microwave, so it is not its counter."""
+    oven = (np.array([2.3, -0.6, 0.75]), np.array([2.6, -0.15, 1.05]))
+    wall = (np.array([2.6, -1.5, 0.0]), np.array([2.7, 1.0, 2.0]))
+    desk = (np.array([1.4, -0.8, 0.0]), np.array([2.15, 0.1, 0.75]))
+    tr, _ = run(
+        [oven, wall, desk],
+        ["microwave", "dining table", "dining table"],
+        params={"table_source": "under_microwave"},
+    )
+    assert [x.group for x in tr.tracks if x.confirmed] == [
+        "microwave"
+    ]  # the oven is a confirmed microwave ...
+    assert not [x for x in tr.tracks if x.surface is not None]  # ... with no counter
+
+
+def test_the_counter_stops_table_reach_m_from_the_microwave():
+    long_counter = (np.array([1.6, -2.5, 0.0]), np.array([2.4, 2.5, 0.75]))
+    tr, _ = run(
+        [long_counter, MICROWAVE],
+        ["dining table", "microwave"],
+        params={"table_source": "under_microwave"},
+    )
+    (counter,) = [x for x in tr.tracks if x.surface is not None]
+    mw = next(x for x in tr.tracks if x.group == "microwave")
+    reach = tr.p["table_reach_m"] + 0.03
+    assert counter.lo[1] >= mw.lo[1] - reach and counter.hi[1] <= mw.hi[1] + reach
+
+
+def test_a_counter_without_its_microwave_goes_and_duplicates_merge():
+    tr, _ = run(
+        [TABLE, MICROWAVE],
+        ["dining table", "microwave"],
+        params={"table_source": "under_microwave"},
+    )
+    (counter,) = [x for x in tr.tracks if x.surface is not None]
+    # a second counter table over the same counter (as grown before a microwave's id changed): merged into the older
+    dup = Track_copy(counter, tr.next_id)
+    tr.next_id += 1
+    dup.hi = dup.hi + [0, 0, 0.05]
+    tr.tracks.append(dup)
+    tr._tables_under_microwaves(1e6)
+    assert [x.id for x in tr.tracks if x.surface is not None] == [counter.id]
+    # its microwave gone (dropped as a fridge, or merged away), with no other microwave on it: the counter goes
+    tr.tracks = [x for x in tr.tracks if x.group != "microwave"]
+    tr._tables_under_microwaves(2e6)
+    assert not [x for x in tr.tracks if x.surface is not None]
+
+
+def Track_copy(tr, new_id):
+    import copy
+
+    c = copy.copy(tr)
+    c.id, c.surface = new_id, dict(tr.surface, microwave=-1)
+    c.lo, c.hi = tr.lo.copy(), tr.hi.copy()
+    return c
+
+
 def test_cut_box_near_a_known_microwave_starts_no_second_one():
     # close up, a box cut by the image side lifts to a biased centre that can miss the track's gate
     # (bag 2026-12-05_113842: 0.67 m off, a second microwave). It is that microwave seen in part.
