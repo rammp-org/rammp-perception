@@ -714,6 +714,29 @@ def test_table_clear_leaves_out_what_stands_on_it():
     assert d.min() >= tr.p["clear_margin_m"] - tr.p["clear_cell_m"]
 
 
+def test_a_weak_whole_image_mask_does_not_hide_the_top():
+    """A 0.10 "refrigerator" whose mask covers the whole image (bag 2026-12-04_175006) is not on the table: the top
+    stays seen and clear. A confident bowl's mask still counts."""
+    tr, (T, D, dets, objs) = _desk_tracker([DESK2], ["dining table"])
+    (want,) = tr.table_clear(T, D, dets)
+    junk = dict(
+        kind="refrigerator",
+        score=0.10,
+        box=np.array([0, 0, W - 1, H - 1.0]),
+        mask=np.ones((H, W), bool),
+    )
+    weak_bowl = dict(kind="bowl", score=0.12, box=junk["box"], mask=junk["mask"])
+    (tb,) = tr.table_clear(T, D, dets + [junk, weak_bowl])
+    assert (
+        tb["top"].sum() == want["top"].sum()
+        and tb["clear"].sum() == want["clear"].sum()
+    )
+    bowl = dict(kind="bowl", score=0.7, box=junk["box"], mask=junk["mask"])
+    assert not tr.table_clear(
+        T, D, dets + [bowl]
+    )  # a confident mask over all of it: no top seen
+
+
 def test_table_clear_has_no_pixel_without_depth():
     tr, (T, D, dets, objs) = _desk_tracker([DESK2], ["dining table"])
     D = D.copy()

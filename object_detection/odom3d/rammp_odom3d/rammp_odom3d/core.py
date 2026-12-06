@@ -1139,9 +1139,13 @@ class Odom3DTracker:
             -1,
         )
         P = Pc @ T_oc[:3, :3].T + T_oc[:3, 3]
-        det_px = np.zeros((H, W), bool)  # every detected non-table object's pixels
+        # the pixels of detections of what stands on a table (small objects, a microwave), at a score that could
+        # start a track: a weak detection's mask can cover half the image (a 0.10 "refrigerator" over the whole
+        # counter, bag 2026-12-04_175006). A fridge beside a table shows through its depth and its track's box.
+        det_px = np.zeros((H, W), bool)
         for d in dets:
-            if GROUP.get(d["kind"]) in (None, "table"):
+            g = GROUP.get(d["kind"])
+            if g not in ("small", "microwave") or d["score"] < p["birth_score"][g]:
                 continue
             m = d.get("mask")
             m = m() if callable(m) else m
