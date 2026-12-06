@@ -114,6 +114,15 @@ DEFAULTS = dict(
     table_thickness_m=0.04,  # drawn box: the top surface and this much below it
     table_min_area_m2=0.04,  # smaller flat patches are noise, not a counter
     table_period_s=1.0,  # a found table is regrown at most this often, a missing one looked for 4x as often
+    # the counter must agree with the depth: its surface reaches the microwave's footprint (within table_touch_m), and
+    # it keeps only the cells within table_reach_m of that footprint (a fridge cabinet's top, an open
+    # door's edge or the arm at counter height joined it before, and a counter 2.2 m long was published)
+    table_touch_m=0.06,
+    table_reach_m=0.6,
+    # a microwave detection or track on a fridge is that fridge: the detector calls the black fridge a microwave, never
+    # the other way round (snorlax 2026-12-05: microwave_6748 on fridge_6620's box, and a counter grown under it)
+    fridge_wins_contain=0.7,
+    fridge_wins_dz_m=0.15,  # ... at the same depth: a microwave on a counter in front of a fridge is a microwave
     table_top_m=(
         0.45,
         1.15,
@@ -163,8 +172,19 @@ def aabb_iou2d(alo, ahi, blo, bhi):
     return float(inter / (a + b - inter))
 
 
+def _cells_near(cells, lo, hi, r):
+    """Cells (N, 2) within r of the box [lo, hi] (2D)."""
+    d = np.maximum(np.maximum(lo - cells, cells - hi), 0.0)
+    return np.hypot(d[:, 0], d[:, 1]) <= r
+
+
 def _inside(p, lo, hi, m=0.05):
     return bool(np.all(p[:2] >= lo[:2] - m) and np.all(p[:2] <= hi[:2] + m))
+
+
+def _inside3d(p, lo, hi, m=0.05):
+    """_inside, and between lo and hi in z too (_inside is the footprint test, 2D on purpose)."""
+    return _inside(p, lo, hi, m) and bool(lo[2] - m <= p[2] <= hi[2] + m)
 
 
 def lift_points(mask, depth_mm, K, box=None, erode=2, step=2, zmax=5.0):
@@ -474,11 +494,13 @@ class Odom3DTracker:
             ):
                 kept.append(d)
         meas = self._small_containment(
-            [
-                m
-                for m in (self._measure(d, depth_mm, T_oc) for d in kept)
-                if m is not None
-            ]
+            self._fridge_wins(
+                [
+                    m
+                    for m in (self._measure(d, depth_mm, T_oc) for d in kept)
+                    if m is not None
+                ]
+            )
         )
         # a detector table on the counter under a microwave is that counter (its surface track), never a second table
         meas = [
@@ -489,6 +511,11 @@ class Odom3DTracker:
                 and m["lo"] is not None
                 and self._on_counter(m["lo"], m["hi"])
             )
+        ]
+        meas = [
+            m
+            for m in meas
+            if not (m["group"] == "microwave" and self._on_fridge(m["c"]))
         ]
         vis = {tr.id: self._visibility(tr, T_co, depth_mm) for tr in self.tracks}
 
@@ -577,12 +604,31 @@ class Odom3DTracker:
                 self._ground_tables(t)
 
     def _tables_under_microwaves(self, t):
-        """One table track per counter a confirmed microwave stands on, its extent the connected surface at the
-        microwave's bottom height. Two microwaves on one counter share it."""
+        """One table track per counter a confirmed microwave stands on: the connected surface at the microwave's
+        bottom height that the depth shows reaching the microwave's footprint, cut to table_reach_m around it. Two
+        microwaves on one counter share it. A counter whose microwave is gone (merged, or dropped as a fridge) moves to
+        a microwave still standing on it, or goes; two counter tables over one counter are one."""
         p = self.p
-        for mw in [x for x in self.tracks if x.confirmed and x.group == "microwave"]:
+        mws = {
+            x.id: x
+            for x in self.tracks
+            if x.confirmed and x.group == "microwave" and x.lo is not None
+        }
+        self._table_t = {k: v for k, v in self._table_t.items() if k in mws}
+        drop = set()
+        for tr in self.tracks:
+            if tr.surface is None or tr.surface["microwave"] in mws:
+                continue
+            new = next((mw for mw in mws.values() if self._stands_on(mw, tr)), None)
+            if new is None:
+                drop.add(tr.id)
+            else:
+                tr.surface["microwave"] = new.id
+        for mw in mws.values():
             has = any(
-                x.surface is not None and x.surface["microwave"] == mw.id
+                x.surface is not None
+                and x.id not in drop
+                and (x.surface["microwave"] == mw.id or self._stands_on(mw, x))
                 for x in self.tracks
             )
             # regrow a found table every table_period_s; look for a missing one 4x as often, so it shows up soon
@@ -591,13 +637,8 @@ class Odom3DTracker:
             if t - self._table_t.get(mw.id, -1e9) < wait:
                 continue
             self._table_t[mw.id] = t
-            if mw.lo is None:
-                continue
-            m = p["table_margin_m"]
-            s = self.support.surface_at(
-                mw.lo[:2] - m, mw.hi[:2] + m, float(mw.lo[2]), p["table_z_tol_m"]
-            )
-            if s is None or s["area"] < p["table_min_area_m2"]:
+            s = self._counter_surface(mw, mws.values())
+            if s is None:
                 continue
             lo = np.array([s["lo"][0], s["lo"][1], s["z"] - p["table_thickness_m"]])
             hi = np.array([s["hi"][0], s["hi"][1], s["z"]])
@@ -606,11 +647,12 @@ class Odom3DTracker:
                     x
                     for x in self.tracks
                     if x.surface is not None
+                    and x.id not in drop
                     and (
                         x.surface["microwave"] == mw.id
                         or (
-                            aabb_gap(x.lo[:2], x.hi[:2], lo[:2], hi[:2]) == 0.0
-                            and abs(x.hi[2] - hi[2]) < p["table_z_tol_m"]
+                            aabb_iou2d(x.lo, x.hi, lo, hi) > 0.1
+                            and abs(x.hi[2] - hi[2]) < 2 * p["table_z_tol_m"]
                         )
                     )
                 ),
@@ -635,6 +677,67 @@ class Odom3DTracker:
             tr.hits += 1
             tr.last_hit_t = t
             tr.score = tr.max_score = max(tr.max_score, float(mw.max_score))
+        # two counter tables over one counter (one grown before a microwave's id changed): the older stays
+        tabs = sorted(
+            (x for x in self.tracks if x.surface is not None and x.id not in drop),
+            key=lambda x: x.id,
+        )
+        for i, A in enumerate(tabs):
+            for B in tabs[i + 1 :]:
+                if A.id in drop or B.id in drop:
+                    continue
+                if (
+                    aabb_iou2d(A.lo, A.hi, B.lo, B.hi) > 0.1
+                    and abs(A.hi[2] - B.hi[2]) < 2 * p["table_z_tol_m"]
+                ):
+                    drop.add(B.id)
+        if drop:
+            self.tracks = [x for x in self.tracks if x.id not in drop]
+
+    def _stands_on(self, mw, tr):
+        """Does a microwave stand on a counter table: its bottom near the top, the surface reaching its footprint?"""
+        p = self.p
+        return abs(float(mw.lo[2]) - tr.hi[2]) < p["table_z_tol_m"] and bool(
+            _cells_near(
+                tr.surface["cells"], mw.lo[:2], mw.hi[:2], p["table_touch_m"]
+            ).any()
+        )
+
+    def _counter_surface(self, mw, mws=()):
+        """The surface a microwave stands on, as the depth shows it: at its bottom height, reaching its footprint
+        (within table_touch_m), cut to the cells within table_reach_m of the footprint -- of any microwave in mws
+        standing on the same surface too, so two microwaves on one counter grow the same counter. None when
+        the depth shows no such surface (a microwave seen on a shelf edge-on, an oven in a wall)."""
+        p = self.p
+        m = p["table_margin_m"]
+        s = self.support.surface_at(
+            mw.lo[:2] - m, mw.hi[:2] + m, float(mw.lo[2]), p["table_z_tol_m"]
+        )
+        if s is None:
+            return None
+        cells = s["cells"]
+        touch = _cells_near(cells, mw.lo[:2], mw.hi[:2], p["table_touch_m"])
+        if not touch.any():
+            return (
+                None  # a surface nearby, but not under the microwave: not its counter
+            )
+        keep = _cells_near(cells, mw.lo[:2], mw.hi[:2], p["table_reach_m"])
+        for o in mws:
+            if (
+                o is not mw
+                and abs(float(o.lo[2]) - s["z"]) < p["table_z_tol_m"]
+                and _cells_near(cells, o.lo[:2], o.hi[:2], p["table_touch_m"]).any()
+            ):
+                keep |= _cells_near(cells, o.lo[:2], o.hi[:2], p["table_reach_m"])
+        cells = cells[keep]
+        res = self.support.p["res"]
+        area = len(cells) * res * res
+        if area < p["table_min_area_m2"]:
+            return None
+        h = res / 2
+        return dict(
+            z=s["z"], cells=cells, area=area, lo=cells.min(0) - h, hi=cells.max(0) + h
+        )
 
     def _ground_tables(self, t):
         """The detector's tables (not the counter): the top is the support surface under the track's footprint, and
@@ -682,6 +785,33 @@ class Odom3DTracker:
         if drop:
             self.tracks = [tr for tr in self.tracks if tr.id not in drop]
 
+    def _fridge_wins(self, meas):
+        """A microwave detection over a fridge detection in the same frame is that fridge: its box mostly inside the
+        fridge's (or the two boxes the same) and at the same depth (within fridge_wins_dz_m). A microwave on a counter
+        in front of a fridge is nearer than it and stays, and so does one without depth."""
+        p = self.p
+        fridges = [
+            m
+            for m in meas
+            if m["group"] == "fridge" and m["kind"] != "tv" and m["z"] is not None
+        ]
+        return [
+            m
+            for m in meas
+            if not (
+                m["kind"] == "microwave"
+                and m["z"] is not None
+                and any(
+                    (
+                        containment(m["box"], f["box"]) > p["fridge_wins_contain"]
+                        or iou(m["box"], f["box"]) > 0.5
+                    )
+                    and abs(m["z"] - f["z"]) < p["fridge_wins_dz_m"]
+                    for f in fridges
+                )
+            )
+        ]
+
     def _small_containment(self, meas):
         """Small objects: a box mostly inside a larger one, at the same depth or with its centre inside it in 3D, is that
         object again (a bowl's rim boxed a second time, often as a cup; a glass in a bowl). The larger is kept, and it is a food container if either says so. A box nearer
@@ -718,6 +848,34 @@ class Odom3DTracker:
             m["c"] is not None
             and k["lo"] is not None
             and bool(np.all(m["c"] >= k["lo"]) and np.all(m["c"] <= k["hi"]))
+        )
+
+    @staticmethod
+    def _overlaps_fridge(mw, fr):
+        """A microwave track on a fridge track: its centre inside the fridge's box (in 3D), or their footprints
+        overlapping and most of the microwave's height inside the fridge's. A microwave standing on top of a fridge
+        is neither."""
+        if mw.lo is None or fr.lo is None:
+            return False
+        if _inside3d(mw.c, fr.lo, fr.hi):
+            return True
+        dz = min(mw.hi[2], fr.hi[2]) - max(mw.lo[2], fr.lo[2])
+        return aabb_iou2d(mw.lo, mw.hi, fr.lo, fr.hi) > 0.2 and dz > 0.5 * (
+            mw.hi[2] - mw.lo[2]
+        )
+
+    def _on_fridge(self, c):
+        """Is a 3D point inside a confirmed, live fridge track's box (5 cm margin, in 3D: not on top of it)? An
+        unconfirmed fridge track (one false detection) never drops a microwave's detections."""
+        if c is None:
+            return False
+        return any(
+            tr.group == "fridge"
+            and tr.confirmed
+            and tr.p_exist > 0
+            and tr.lo is not None
+            and _inside3d(c, tr.lo, tr.hi)
+            for tr in self.tracks
         )
 
     def _on_counter(self, lo, hi, confirmed_only=False):
@@ -873,7 +1031,16 @@ class Odom3DTracker:
         for a in range(len(conf)):
             for b in range(a + 1, len(conf)):
                 A, B = conf[a], conf[b]
-                if A.group != B.group or A.id in drop or B.id in drop:
+                if A.id in drop or B.id in drop:
+                    continue
+                if {A.group, B.group} == {"fridge", "microwave"}:
+                    mw, fr = (A, B) if A.group == "microwave" else (B, A)
+                    if self._overlaps_fridge(mw, fr):
+                        drop.add(
+                            mw.id
+                        )  # the fridge wins; its counter table is let go in _tables_under_microwaves
+                    continue
+                if A.group != B.group:
                     continue
                 if A.surface is not None or B.surface is not None:
                     continue  # the counter is kept by its microwave; a detector table on it is dropped in _ground_tables
