@@ -73,6 +73,28 @@ RF-DETR (`rammp-perception/rfdetr`):
 | --------- | ------- | -------------------------------------------------- |
 | `model`   | `small` | COCO RF-DETR-Seg size: `nano`, `small` or `medium` |
 
+### YOLO supplement
+
+Off by default. With `yolo_weights` set, a fine-tuned closed-set Ultralytics YOLO runs on the same frame as the
+segmenter's own model, and its detections above a per-class threshold are added to the frame's message. It is for
+the [odom3d tracker](#odom3d-tracker): classes the segmenter cannot see (the fork holder has no COCO class) and objects
+it sees badly (a lidded food container). It needs `tracking: false` and `classes_tracking.yaml`, the tracker's
+configuration, and refuses to start otherwise. The rfdetr image has Ultralytics and copies
+`object_detection/models/` (the weights, their provenance and SHA-256) to `/models/scene/`.
+
+| Parameter        | Default | Meaning                                                                                  |
+| ---------------- | ------- | ---------------------------------------------------------------------------------------- |
+| `yolo_weights`   | empty   | the model's `.pt` (segment or detect); empty = off                                       |
+| `yolo_sha256`    | empty   | the file's SHA-256 from `object_detection/models/README.md`; set = refuse any other file |
+| `yolo_imgsz`     | `640`   | network input size                                                                       |
+| `yolo_dedup_iou` | `0.5`   | a segmenter detection overlapping a YOLO one by this IoU is that object                  |
+
+In the class list each label names the model's classes it takes (`yolo`) and the YOLO score it needs
+(`yolo_min_score`, default `default_yolo_min_score`, 0.6; the shipped model's are 0.70 to 0.75, chosen on its
+validation frames). Any other class the model has is dropped. Where both
+models box one object (IoU at least `yolo_dedup_iou`, whatever the two labels), only the YOLO detection is kept:
+otherwise the segmenter calling the fork holder a cup would start a drink cup track on it.
+
 ## The class list
 
 `object_detection/config/classes.yaml`, built into every image at `/etc/rammp/perception/classes.yaml`:
@@ -88,6 +110,10 @@ RF-DETR (`rammp-perception/rfdetr`):
 Several prompts can fire on one object. Within a label, a detection whose box overlaps a higher-scoring one by
 IoU 0.7 or more is dropped, so each object is reported once. A closed, lidded container has no COCO class, so
 RF-DETR finds food containers only when they look like bowls.
+
+`classes_tracking.yaml` (for the odom3d tracker, below) also has the [YOLO supplement](#yolo-supplement)'s class names
+(`yolo`): `food_container` → food container, `cup` → drink cup, and `fork_holder` → **fork holder**, a label with
+no prompt and no COCO class. With the supplement off, no detector reports it.
 
 ## SAM3
 
@@ -202,7 +228,8 @@ where it is in the room instead: in the `odom` frame. The demo objects do not mo
 map, only the camera's pose is needed to know where it is in the image, and wheel odometry gives that.
 
 For each detection it reads the registered depth under the object's mask, lifts it into `odom` and matches it to the
-tracked objects of the same class group (`fridge`, `microwave`, `table`, `food container` with `drink cup`). The
+tracked objects of the same class group (`fridge`, `microwave`, `table`, `food container` with `drink cup`,
+`fork holder`). The
 cost is the 3D gap to the object's extent plus the overlap with its projected box. A label flip within a group does
 not change an id. A new object needs 3 detections over at least 0.3 s, one of them confident, and a plausible size
 and height for its class: a fridge stands on the floor and is over 0.45 m tall. A detection cut by the left or right
@@ -246,6 +273,13 @@ cup track within 10 cm (`small_merge_m`) of a food container in the floor plane,
 merged into it without its cup votes, and stays a food container unless cups clearly outvote it. Every vote fades all of a track's votes, so a label from old evidence wears off. A cup
 standing apart from the bowl keeps its own track and label.
 
+**The fork holder** (only from the [YOLO supplement](#yolo-supplement)) is a class group of its own, so it never
+trades an id or a label with a cup or a food container. It wins over a cup on it: a cup or food container box mostly
+inside a holder box of the same frame and at the same depth, or a cup detection whose 3D centre is inside a confirmed
+holder track's box (2 cm margin), is the holder. A cup standing beside the holder stays a cup. Its thresholds
+(`birth_score`, `confirm_score` 0.6, `decay` 0.9) assume the supplement's own cut-off (0.75 for the holder). Its pixels count as
+something on the table in `/perception/table_clear`.
+
 **The clear part of each table** is published on `/perception/table_clear` (`ObjectDetections`), once per detection
 frame and only while something subscribes. Its header is the detection frame's, so the depth frame with the same
 stamp goes with it. Per table odom3d shows (confirmed, `p_exist` at least `show_p`) it has two objects with the table's box (`pose`/`size`, turned as on
@@ -279,6 +313,9 @@ and is remapped to publish on `/perception/object_detections_raw`. odom3d then p
 params:
   classes_file: /etc/rammp/perception/classes_tracking.yaml
   tracking: false
+  # optional, off when absent: the fine-tuned YOLO supplement (see "YOLO supplement")
+  # yolo_weights: /models/scene/<file>.pt
+  # yolo_sha256: <its SHA-256 from object_detection/models/README.md>
 command: [--ros-args, -r, /perception/object_detections:=/perception/object_detections_raw]
 # object_tracker: odom3d, see rammp-alternative.odom3d.yaml
 ```

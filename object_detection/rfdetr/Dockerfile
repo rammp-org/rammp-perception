@@ -21,8 +21,13 @@ FROM ghcr.io/rammp-org/rammp-cuda:2.4.0-jp6
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # Pinned to the versions measured on abra. torch and torchvision come from rammp-cuda; numpy stays at its pin.
+# Ultralytics is for the optional fine-tuned YOLO supplement (yolo_weights, off by default; rammp_detection_common/
+# yolo.py), at the yoloe image's pin; it goes in second so it cannot move rfdetr's pins.
 RUN pip install --no-cache-dir \
-      rfdetr==1.11.2 transformers==5.19.0 supervision==0.30.9 numpy==1.26.4
+      rfdetr==1.11.2 transformers==5.19.0 supervision==0.30.9 numpy==1.26.4 \
+ && pip install --no-cache-dir ultralytics==8.4.174 numpy==1.26.4
+# Never pip-install or download at run time: what the image has is what runs.
+ENV YOLO_AUTOINSTALL=false YOLO_OFFLINE=true YOLO_CONFIG_DIR=/tmp/ultralytics
 
 # ultralytics and supervision depend on the desktop opencv-python, which needs libGL. Replace it with the
 # headless build (both install into cv2/, so remove both, then reinstall headless).
@@ -65,14 +70,17 @@ RUN . /opt/ros/humble/setup.sh \
 
 # Build-time check that needs no GPU: the stack imports and the node's module loads.
 RUN . /module_ws/install/setup.sh && python3 -c "\
-import rfdetr, trackers; \
+import rfdetr, trackers, ultralytics; \
 from rammp_perception_interfaces.msg import ObjectDetections; \
-import rammp_rfdetr.node; \
-print('rfdetr ok')"
+import rammp_rfdetr.node, rammp_detection_common.yolo; \
+print('rfdetr ok, ultralytics', ultralytics.__version__)"
 
 COPY object_detection/config/classes.yaml /etc/rammp/perception/classes.yaml
-# Used instead (classes_file) when the segmenter feeds the odom3d tracker: low thresholds, plus tv.
+# Used instead (classes_file) when the segmenter feeds the odom3d tracker: low thresholds, plus tv, and the YOLO
+# supplement's class names.
 COPY object_detection/config/classes_tracking.yaml /etc/rammp/perception/classes_tracking.yaml
+# The YOLO supplement's weights and their provenance (models/README.md): yolo_weights=/models/scene/<file>.pt.
+COPY object_detection/models /models/scene
 
 # The node binary itself, not `ros2 run`, so SIGTERM reaches it (see the yoloe Dockerfile).
 ENTRYPOINT ["/ros_entrypoint.sh", "/module_ws/install/rammp_rfdetr/lib/rammp_rfdetr/rfdetr_node"]

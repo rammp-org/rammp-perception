@@ -41,10 +41,12 @@ class RfdetrBackend:
         unknown = set(classes.coco_to_label) - set(COCO_CLASSES.values())
         if unknown:
             raise ValueError(f"not COCO class names: {sorted(unknown)}")
+        # a label only the YOLO supplement reports (the fork holder) is not missing
         missing = [
             label
             for label in classes.labels
             if label not in classes.coco_to_label.values()
+            and label not in classes.yolo_to_label.values()
         ]
         if missing:
             node.get_logger().warn(

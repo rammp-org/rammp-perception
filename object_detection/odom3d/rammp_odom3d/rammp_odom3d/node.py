@@ -35,7 +35,8 @@ flatbot bags), set camera_extrinsic = [x, y, z, qx, qy, qz, qw] of the optical f
 a hand-eye fit on bag data) and only odom_frame <- base_frame is looked up.
 
 Detector classes: perception_class is mapped to the tracker's kinds with label_kinds (defaults below: the rammp
-classes.yaml labels, plus "tv" which may only ever confirm a fridge-shaped object).
+classes.yaml labels, plus "tv" which may only ever confirm a fridge-shaped object, and "fork holder", which only the
+optional YOLO supplement reports).
 """
 
 from __future__ import annotations
@@ -71,6 +72,7 @@ LABEL_KINDS = {
     "food container": "bowl",
     "drink cup": "cup",
     "tv": "tv",
+    "fork holder": "fork holder",  # from the optional YOLO supplement only (rammp_detection_common/yolo.py)
 }
 
 

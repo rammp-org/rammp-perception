@@ -30,6 +30,11 @@ class ClassMap:
     coco_to_label: dict[str, str]
     min_scores: dict[str, float] = field(default_factory=dict)
     default_min_score: float = 0.25
+    # A fine-tuned closed-set YOLO's class names (yolo.py, the optional supplement), and the score each label needs
+    # from it: kept apart from min_scores, which are the primary detector's (0.10 when feeding odom3d).
+    yolo_to_label: dict[str, str] = field(default_factory=dict)
+    yolo_min_scores: dict[str, float] = field(default_factory=dict)
+    default_yolo_min_score: float = 0.6
 
     @classmethod
     def load(cls, path: str) -> ClassMap:
@@ -39,13 +44,18 @@ class ClassMap:
     @classmethod
     def from_dict(cls, doc: dict) -> ClassMap:
         default = float(doc.get("default_min_score", 0.25))
+        yolo_default = float(doc.get("default_yolo_min_score", 0.6))
         labels, prompts, coco, mins = [], {}, {}, {}
+        yolo, yolo_mins = {}, {}
         for entry in doc["classes"]:
             label = entry["label"]
             if label in labels:
                 raise ValueError(f"class {label!r} is listed twice")
             labels.append(label)
-            for p in entry.get("prompts") or [label]:
+            # no prompts key: the label is its own prompt; `prompts: []`: none (a class only the YOLO supplement
+            # reports, which must not change the YOLOE engine)
+            own = entry.get("prompts")
+            for p in [label] if own is None else own:
                 if prompts.setdefault(p, label) != label:
                     raise ValueError(
                         f"prompt {p!r} maps to both {prompts[p]!r} and {label!r}"
@@ -55,8 +65,15 @@ class ClassMap:
                     raise ValueError(
                         f"COCO class {c!r} maps to both {coco[c]!r} and {label!r}"
                     )
+            for n in entry.get("yolo") or []:
+                if yolo.setdefault(n, label) != label:
+                    raise ValueError(
+                        f"YOLO class {n!r} maps to both {yolo[n]!r} and {label!r}"
+                    )
             mins[label] = float(entry.get("min_score", default))
-        return cls(labels, prompts, coco, mins, default)
+            if entry.get("yolo"):
+                yolo_mins[label] = float(entry.get("yolo_min_score", yolo_default))
+        return cls(labels, prompts, coco, mins, default, yolo, yolo_mins, yolo_default)
 
     @property
     def prompts(self) -> list[str]:
@@ -68,6 +85,9 @@ class ClassMap:
 
     def min_score(self, label: str) -> float:
         return self.min_scores.get(label, self.default_min_score)
+
+    def yolo_min_score(self, label: str) -> float:
+        return self.yolo_min_scores.get(label, self.default_yolo_min_score)
 
 
 def box_iou(a: np.ndarray, b: np.ndarray) -> float:

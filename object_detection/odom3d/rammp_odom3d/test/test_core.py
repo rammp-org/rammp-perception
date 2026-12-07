@@ -1232,3 +1232,135 @@ def test_table_clear_skips_a_table_render_hides():
     assert tr.table_clear(T, D, dets)
     tb.p_exist = tr.p["show_p"] / 2
     assert not tr.table_clear(T, D, dets)
+
+
+# ----------------------------------------------------------------------------- the fork holder (YOLO supplement)
+HOLDER = (
+    np.array([1.95, -0.32, DESK_TOP]),
+    np.array([2.05, -0.25, DESK_TOP + 0.15]),
+)  # 10 x 7 cm, its lip 15 cm over the table, 15 cm beside the bowl
+
+
+def test_a_fork_holder_beside_the_bowl_and_cup_is_its_own_track():
+    def dets(objs):
+        out = bowl_and_cup([objs[0], objs[1], objs[2]])
+        if objs[3] is not None:
+            out.append(
+                dict(kind="fork holder", score=0.7, box=objs[3][0], mask=objs[3][1])
+            )
+        return out
+
+    _, shown = run_dets([DESK2, BOWL, CUP, HOLDER], dets)
+    ids = ids_by_label(shown)
+    assert {k: len(v) for k, v in ids.items() if k != "table"} == {
+        "food container": 1,
+        "drink cup": 1,
+        "fork holder": 1,
+    }
+
+
+def test_a_cup_detection_on_the_fork_holder_is_the_holder():
+    """A COCO detector calls the holder, or the fork block in its top half, a cup: no drink cup track there, from the
+    frames the holder is also detected in and, once its track is confirmed, from the frames it is not."""
+
+    def dets_at(k):
+        def dets(objs):
+            h = objs[1]
+            if h is None:
+                return []
+            box, m = h
+            top = box.copy()
+            top[3] = box[1] + 0.5 * (box[3] - box[1])
+            tm = np.zeros_like(m)
+            tm[int(top[1]) : int(top[3]) + 1, int(top[0]) : int(top[2]) + 1] = True
+            out = [dict(kind="cup", score=0.5, box=top, mask=tm & m)]
+            if (
+                k[0] % 2 == 0
+            ):  # the high-threshold holder detection misses every other frame
+                out.append(dict(kind="fork holder", score=0.7, box=box, mask=m))
+            k[0] += 1
+            return out
+
+        return dets
+
+    _, shown = run_dets([DESK2, HOLDER], dets_at([0]))
+    ids = ids_by_label(shown)
+    assert len(ids.get("fork holder", ())) == 1 and "drink cup" not in ids
+
+
+def test_without_holder_detections_a_cup_there_is_still_a_cup():
+    """The supplement off: the same cup detections make a drink cup track, as before."""
+
+    def dets(objs):
+        h = objs[1]
+        return [] if h is None else [dict(kind="cup", score=0.5, box=h[0], mask=h[1])]
+
+    _, shown = run_dets([DESK2, HOLDER], dets)
+    assert len(ids_by_label(shown).get("drink cup", ())) == 1
+
+
+def test_one_cup_from_two_detectors_in_one_frame_is_one_track():
+    """The YOLO supplement drops the primary's box when they overlap; odom3d's own per-group NMS covers a pair that
+    slips through (two boxes of one cup, a few pixels apart)."""
+
+    def dets(objs):
+        c = objs[1]
+        if c is None:
+            return []
+        shifted = c[0] + np.array([2.0, -2.0, 2.0, -2.0])
+        return [
+            dict(kind="cup", score=0.9, box=c[0], mask=c[1]),
+            dict(kind="cup", score=0.2, box=shifted, mask=c[1]),
+        ]
+
+    _, shown = run_dets([DESK2, CUP], dets)
+    assert len(ids_by_label(shown).get("drink cup", ())) == 1
+
+
+def test_a_cup_2_cm_beside_the_fork_holder_stays_a_cup():
+    cup = (
+        np.array([1.96, -0.23, DESK_TOP]),
+        np.array([2.03, -0.16, DESK_TOP + 0.10]),
+    )  # 2 cm from the holder's side
+
+    def dets(objs):
+        out = []
+        if objs[1] is not None:
+            out.append(
+                dict(kind="fork holder", score=0.7, box=objs[1][0], mask=objs[1][1])
+            )
+        if objs[2] is not None:
+            out.append(dict(kind="cup", score=0.5, box=objs[2][0], mask=objs[2][1]))
+        return out
+
+    _, shown = run_dets([DESK2, HOLDER, cup], dets)
+    ids = ids_by_label(shown)
+    assert len(ids.get("fork holder", ())) == 1 and len(ids.get("drink cup", ())) == 1
+
+
+def test_holder_wins_drops_a_cup_on_the_holder_never_a_bowl_round_it():
+    """_holder_wins on measurements at one depth: the cup inside the holder's box goes; a bowl whose box holds the
+    holder's (the holder in front of it) stays, and so does a cup nearer the camera than the holder."""
+    tr = Odom3DTracker(K, W, H)
+
+    def m(group, kind, box, z):
+        c = np.array([2.0, 0.0, 0.8])
+        return dict(
+            group=group,
+            kind=kind,
+            box=np.array(box, float),
+            z=z,
+            c=c,
+            lo=c - 0.05,
+            hi=c + 0.05,
+        )
+
+    holder = m("holder", "fork holder", [300, 100, 340, 180], 1.0)
+    on = m("small", "cup", [305, 100, 335, 140], 1.0)
+    bowl = m("small", "bowl", [280, 90, 400, 200], 1.0)
+    front = m("small", "cup", [305, 100, 335, 140], 0.8)
+    front["c"] = np.array([1.8, 0.0, 0.8])
+    kept = tr._holder_wins([holder, on, bowl, front])
+    assert [x["kind"] for x in kept] == ["fork holder", "bowl", "cup"] and kept[
+        2
+    ] is front
