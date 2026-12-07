@@ -28,7 +28,7 @@ mask the top's pixels that are not clear, and "table clear" (instance table_<id>
 whole visible top is the union of the two masks; box = the mask's bounding box. A part with no pixels is STATE_OCCLUDED
 with a zero box; with no mask at all label_image is 0x0. See core.Odom3DTracker.table_clear. The robot's own links
 (robot_links, TF odom_frame <- each at the frame's stamp) are not an obstacle in it where they stand well above the
-top: the arm over a table does not mark the top under it. A link without TF leaves the robot in (warned once).
+top: the arm over a table does not mark the top under it. A link without TF leaves the robot in (warned once per loss).
 
 Pose source: TF odom_frame <- camera optical frame at each stamp. If the TF tree has no base->camera link (the
 flatbot bags), set camera_extrinsic = [x, y, z, qx, qy, qz, qw] of the optical frame in base_frame (from
@@ -249,19 +249,22 @@ class Odom3dNode(Node):
         # the robot's links, in order along its chain: in table_clear, depth within tracker_params.clear_robot_m of
         # the segments between them (and clear_robot_above_m above the top) is not an obstacle ([] = off)
         self._robot_warned = False
-        self.robot_links = list(
-            p(
-                "robot_links",
-                [
-                    "arm_shoulder_link",
-                    "arm_half_arm_1_link",
-                    "arm_half_arm_2_link",
-                    "arm_forearm_link",
-                    "arm_spherical_wrist_1_link",
-                    "arm_spherical_wrist_2_link",
-                    "arm_bracelet_link",
-                    "arm_robotiq_85_base_link",
-                ],
+        self.robot_links = (
+            list(  # `or []`: Humble hands an empty list parameter over as None
+                p(
+                    "robot_links",
+                    [
+                        "arm_shoulder_link",
+                        "arm_half_arm_1_link",
+                        "arm_half_arm_2_link",
+                        "arm_forearm_link",
+                        "arm_spherical_wrist_1_link",
+                        "arm_spherical_wrist_2_link",
+                        "arm_bracelet_link",
+                        "arm_robotiq_85_base_link",
+                    ],
+                )
+                or []
             )
         )
         extr = list(
@@ -394,14 +397,19 @@ class Odom3dNode(Node):
             except TransformException as e:
                 if (
                     not self._robot_warned
-                ):  # once: a robot without an arm (flatbot) never has these frames
+                ):  # once per loss: re-armed when every link is back
                     self.get_logger().warn(
                         f"table_clear: no TF {self.odom_frame} <- {link} ({e}); the robot is not left out of it "
-                        "(set robot_links: [] if it has no arm)"
+                        "until it is back (robot_links: [] turns this off)"
                     )
                     self._robot_warned = True
                 return ()
             pts.append(matrix_from_tf(tf)[:3, 3])
+        if self._robot_warned:
+            self.get_logger().info(
+                "table_clear: the robot's links are back in TF; the robot is left out again"
+            )
+            self._robot_warned = False
         pts = np.array(pts)
         return np.stack([pts[:-1], pts[1:]], axis=1)
 

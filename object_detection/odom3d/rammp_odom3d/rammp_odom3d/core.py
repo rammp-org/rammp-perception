@@ -1398,12 +1398,10 @@ class Odom3DTracker:
             -1,
         )
         P = Pc @ T_oc[:3, :3].T + T_oc[:3, 3]
-        robot_px = (
-            self._near_robot(
-                P, ok, np.asarray(robot, dtype=np.float64), p["clear_robot_m"]
-            )
+        segs = (
+            np.asarray(robot, dtype=np.float64)
             if len(robot) and p["clear_robot_m"] > 0
-            else np.zeros((H, W), bool)
+            else None
         )
         # the pixels of detections of what stands on a table (small objects, a microwave), at a score that could
         # start a track: a weak detection's mask can cover half the image (a 0.10 "refrigerator" over the whole
@@ -1469,9 +1467,13 @@ class Odom3DTracker:
                 continue
             tall = np.maximum(p["clear_obstacle_m"], 1.5 * tol)
             obst_px = nearw & (((h > tall) & (h < 1.5)) | (detw & (h > -tol)))
-            obst_px &= ~(
-                robot_px[w] & (h > p["clear_robot_above_m"])
-            )  # the arm over the top
+            if (
+                segs is not None
+            ):  # the arm over the top: only the obstacles well above it are tested
+                arm = obst_px & (h > p["clear_robot_above_m"])
+                if arm.any():
+                    arm[arm] = self._near_robot(Pw[arm], segs, p["clear_robot_m"])
+                    obst_px &= ~arm
             g = np.zeros(shape, bool)
             ij = np.clip(
                 np.floor((Pw[obst_px][:, :2] - lo) / res).astype(int),
@@ -1532,23 +1534,14 @@ class Odom3DTracker:
         return out
 
     @staticmethod
-    def _near_robot(P, ok, segs, radius):
-        """HxW bool: the depth points (`ok`) within `radius` of a segment of `segs` (N, 2, 3)."""
-        out = np.zeros(ok.shape, bool)
-        Q = P[ok]
-        lo, hi = segs.min(axis=(0, 1)) - radius, segs.max(axis=(0, 1)) + radius
-        cand = np.all(
-            (Q > lo) & (Q < hi), axis=1
-        )  # the box round the robot first: most of the image is not near it
-        Qc = Q[cand]
-        near = np.zeros(len(Qc), bool)
+    def _near_robot(Q, segs, radius):
+        """(N,) bool: the points Q (N, 3) within `radius` of a segment of `segs` (M, 2, 3)."""
+        near = np.zeros(len(Q), bool)
         for A, B in segs:
             AB = B - A
-            t = np.clip((Qc - A) @ AB / max(float(AB @ AB), 1e-12), 0.0, 1.0)
-            near |= np.linalg.norm(Qc - (A + t[:, None] * AB), axis=1) < radius
-        idx = np.flatnonzero(ok)[np.flatnonzero(cand)[near]]
-        out.flat[idx] = True
-        return out
+            t = np.clip((Q - A) @ AB / max(float(AB @ AB), 1e-12), 0.0, 1.0)
+            near |= np.linalg.norm(Q - (A + t[:, None] * AB), axis=1) < radius
+        return near
 
     def _facing_up(self, P, ok, where):
         """Of the pixels `where`, those whose surface faces up: the normal from the neighbours 2 px away (central

@@ -265,7 +265,7 @@ Pixels without depth are in neither mask. The robot's own body is not on the tab
 `clear_robot_m` of the segments between the `robot_links` (TF at the frame's stamp) and at least
 `clear_robot_above_m` above the top is not an obstacle, so the arm parked over a table does not mark the top under it
 not clear; lower down (the gripper beside a cup) everything still counts. A link without TF leaves the
-robot in (warned once). Consumers add their own footprint and edge margins.
+robot in (warned once per loss). Consumers add their own footprint and edge margins.
 
 ### Wiring
 
