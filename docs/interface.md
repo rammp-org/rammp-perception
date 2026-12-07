@@ -294,7 +294,11 @@ footprint (the counter's surface cells, another table's turned box), faces up (`
 ±3 cm at 1 m. It is clear when it is at least `clear_margin_m` from anything on the table: the mask of a small-object or
 microwave detection at a score that could start a track (a weak whole-image mask once hid the counter), a tracked
 object's turned box, or a point clearly taller than the depth noise (`clear_obstacle_m`, or 1.5× the tolerance).
-Pixels without depth are in neither mask. Consumers add their own footprint and edge margins.
+Pixels without depth are in neither mask. The robot's own body is not on the table: a depth point within
+`clear_robot_m` of the segments between the `robot_links` (TF at the frame's stamp) and at least
+`clear_robot_above_m` above the top is not an obstacle, so the arm parked over a table does not mark the top under it
+not clear; lower down (the gripper beside a cup) everything still counts. A link without TF leaves the
+robot in (warned once per loss). Consumers add their own footprint and edge margins.
 
 ### Wiring
 
@@ -366,6 +370,7 @@ object went from 1.0 to 1.4–2.2 on the flatbot bags.
 | `base_frame`          | `base_link`                          | the robot frame `camera_extrinsic` is given in                               |
 | `camera_extrinsic`    | unset                                | `[x, y, z, qx, qy, qz, qw]` of the optical frame in `base_frame`; unset = TF |
 | `publish_out_of_view` | `false`                              | also publish remembered objects outside the image, as `STATE_OCCLUDED`       |
+| `robot_links`         | the Gen3's `arm_*` links             | its links in chain order: not an obstacle in table_clear (`[]` = off)        |
 | `render_stride`       | `1`                                  | publish every Nth camera frame                                               |
 | `depth_slop_s`        | `0.02`                               | how far apart in time a depth frame may be from its detections               |
 | `tf_wait_s`           | `0.08`                               | how long to wait for odometry at a frame's stamp before using the newest     |
@@ -401,6 +406,8 @@ object went from 1.0 to 1.4–2.2 on the flatbot bags.
 | `clear_min_up`        | `0.8`          | table_clear: a top point's normal is at least this vertical                   |
 | `clear_obstacle_m`    | `0.04`         | table_clear: a point this far above the top is something on it                |
 | `clear_margin_m`      | `0.02`         | table_clear: clear = at least this far from anything on the top               |
+| `clear_robot_m`       | `0.25`         | table_clear: depth this close to a `robot_links` segment is the robot's own   |
+| `clear_robot_above_m` | `0.20`         | ... where it is at least this far above the top                               |
 | `support`             | `{}`           | overrides of `rammp_odom3d.support.SUPPORT_DEFAULTS` (grid, sampling, fading) |
 
 Measured on the flatbot bags (2026-11-10, two runs of about 50 s, RF-DETR-Seg S at 5 Hz): 1 id per object and 0 id

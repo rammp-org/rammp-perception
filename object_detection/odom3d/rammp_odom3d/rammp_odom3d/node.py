@@ -26,7 +26,9 @@ table_clear_topic (ObjectDetections, header = the detection frame's, so its dept
 shown table two objects sharing its pose/size (its turned box, as on output_topic): "table" (instance table_<id>), its
 mask the top's pixels that are not clear, and "table clear" (instance table_<id>_clear), its mask the clear pixels. The
 whole visible top is the union of the two masks; box = the mask's bounding box. A part with no pixels is STATE_OCCLUDED
-with a zero box; with no mask at all label_image is 0x0. See core.Odom3DTracker.table_clear.
+with a zero box; with no mask at all label_image is 0x0. See core.Odom3DTracker.table_clear. The robot's own links
+(robot_links, TF odom_frame <- each at the frame's stamp) are not an obstacle in it where they stand well above the
+top: the arm over a table does not mark the top under it. A link without TF leaves the robot in (warned once per loss).
 
 Pose source: TF odom_frame <- camera optical frame at each stamp. If the TF tree has no base->camera link (the
 flatbot bags), set camera_extrinsic = [x, y, z, qx, qy, qz, qw] of the optical frame in base_frame (from
@@ -246,6 +248,27 @@ class Odom3dNode(Node):
         table_clear_topic = p("table_clear_topic", "/perception/table_clear")
         self.odom_frame = p("odom_frame", "odom")
         self.base_frame = p("base_frame", "base_link")
+        # the robot's links, in order along its chain: in table_clear, depth within tracker_params.clear_robot_m of
+        # the segments between them (and clear_robot_above_m above the top) is not an obstacle ([] = off)
+        self._robot_warned = False
+        self.robot_links = (
+            list(  # `or []`: Humble hands an empty list parameter over as None
+                p(
+                    "robot_links",
+                    [
+                        "arm_shoulder_link",
+                        "arm_half_arm_1_link",
+                        "arm_half_arm_2_link",
+                        "arm_forearm_link",
+                        "arm_spherical_wrist_1_link",
+                        "arm_spherical_wrist_2_link",
+                        "arm_bracelet_link",
+                        "arm_robotiq_85_base_link",
+                    ],
+                )
+                or []
+            )
+        )
         extr = list(
             p("camera_extrinsic", [0.0])
         )  # [x y z qx qy qz qw] optical frame in base_frame; [0.0] = use TF
@@ -359,6 +382,39 @@ class Odom3dNode(Node):
         T = matrix_from_tf(tf)
         return T @ self.T_base_cam if self.T_base_cam is not None else T
 
+    def _robot(self, stamp):
+        """The robot's links as segments (N, 2, 3) in odom at stamp (the newest TF if that is not there yet), or ()
+        when a link has no TF."""
+        if len(self.robot_links) < 2:
+            return ()
+        pts = []
+        for link in self.robot_links:
+            try:
+                try:
+                    tf = self.tf.lookup_transform(
+                        self.odom_frame, link, Time.from_msg(stamp)
+                    )
+                except TransformException:
+                    tf = self.tf.lookup_transform(self.odom_frame, link, Time())
+            except TransformException as e:
+                if (
+                    not self._robot_warned
+                ):  # once per loss: re-armed when every link is back
+                    self.get_logger().warn(
+                        f"table_clear: no TF {self.odom_frame} <- {link} ({e}); the robot is not left out of it "
+                        "until it is back (robot_links: [] turns this off)"
+                    )
+                    self._robot_warned = True
+                return ()
+            pts.append(matrix_from_tf(tf)[:3, 3])
+        if self._robot_warned:
+            self.get_logger().info(
+                "table_clear: the robot's links are back in TF; the robot is left out again"
+            )
+            self._robot_warned = False
+        pts = np.array(pts)
+        return np.stack([pts[:-1], pts[1:]], axis=1)
+
     # ------------------------------------------------------------------ detections
     def _on_detections(self, msg: ObjectDetections) -> None:
         with self.ready:
@@ -437,7 +493,7 @@ class Odom3dNode(Node):
         # outside the lock, so the camera-rate render does not wait on it: only this thread changes the tracks, and
         # table_clear only reads them
         clear = (
-            self.tracker.table_clear(T, D, dets)
+            self.tracker.table_clear(T, D, dets, self._robot(msg.header.stamp))
             if self.clear_pub is not None
             and self.clear_pub.get_subscription_count() > 0
             and D is not None

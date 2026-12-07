@@ -20,7 +20,7 @@ FROM ghcr.io/rammp-org/rammp-cuda:2.4.0-jp6 AS interfaces
 ARG INTERFACES_REF=v2.3.0
 COPY interfaces /staged
 RUN if [ -d /staged/rammp_perception_interfaces ]; then \
-      echo "using staged rammp_perception_interfaces" && cp -r /staged/rammp_perception_interfaces /rammp_perception_interfaces; \
+      echo "using staged rammp_perception_interfaces" && cp -R /staged/rammp_perception_interfaces /rammp_perception_interfaces; \
     else \
       git clone --depth 1 --branch "${INTERFACES_REF}" https://github.com/rammp-org/rammp-interfaces-ros2.git /src \
       && mv /src/rammp_perception_interfaces /rammp_perception_interfaces; \

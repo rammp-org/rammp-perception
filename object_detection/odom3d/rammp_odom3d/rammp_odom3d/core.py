@@ -184,6 +184,13 @@ DEFAULTS = dict(
     clear_obstacle_m=0.04,  # a point this far above the top (or 1.5x the tolerance) is something on it
     clear_margin_m=0.02,  # clear = at least this far from any obstacle (consumers add their own footprint)
     clear_cell_m=0.01,
+    # the robot's own body (table_clear's `robot`: its links as segments) is not something on the table: a depth point
+    # within clear_robot_m of a segment and at least clear_robot_above_m above the top is not an obstacle. gen_1_5: the
+    # parked Gen3's wrist, with the ring and cabling round it, stands 12-23 cm off the line through its link origins,
+    # 30-50 cm above the table, and marked a patch of the empty table under it not clear. Lower down (the gripper
+    # beside a cup) everything still counts
+    clear_robot_m=0.25,
+    clear_robot_above_m=0.20,
     # oriented boxes: a table's yaw is the smallest rectangle round its top's cells, with this fraction of them trimmed
     # off each side (stray cells, smear); each refit moves the yaw this far toward the new one
     rect_trim=0.01,
@@ -1441,12 +1448,14 @@ class Odom3DTracker:
         return tr.label_shown
 
     # ------------------------------------------------------------ the tables' clear part
-    def table_clear(self, T_odom_cam, depth_mm, dets=()):
+    def table_clear(self, T_odom_cam, depth_mm, dets=(), robot=()):
         """Which part of each shown table's top (confirmed, p_exist >= show_p) is clear, in this depth frame: a list of dict(tid, top, clear,
         pos_odom, size, yaw) with `top` and `clear` HxW bool masks (clear is part of top). `top`: depth points on the top
         (inside its footprint, within the range-dependent tolerance of its height); `clear`: those at least
         clear_margin_m from anything on it -- a detection's mask (dets as for update()), a tracked object's box, or a
-        point clearly taller than the depth noise. Pixels without depth are in neither. Pure: changes no track."""
+        point clearly taller than the depth noise. Pixels without depth are in neither. `robot`: the robot's links as
+        segments (A, B) in odom; a point within clear_robot_m of one and at least clear_robot_above_m above the top is
+        the robot's own, not an obstacle, so the arm over the table does not hide it. Pure: changes no track."""
         p = self.p
         if depth_mm is None:
             return []
@@ -1474,6 +1483,11 @@ class Odom3DTracker:
             -1,
         )
         P = Pc @ T_oc[:3, :3].T + T_oc[:3, 3]
+        segs = (
+            np.asarray(robot, dtype=np.float64)
+            if len(robot) and p["clear_robot_m"] > 0
+            else None
+        )
         # the pixels of detections of what stands on a table (small objects, a microwave), at a score that could
         # start a track: a weak detection's mask can cover half the image (a 0.10 "refrigerator" over the whole
         # counter, bag 2026-12-04_175006). A fridge beside a table shows through its depth and its track's box.
@@ -1541,6 +1555,13 @@ class Odom3DTracker:
                 continue
             tall = np.maximum(p["clear_obstacle_m"], 1.5 * tol)
             obst_px = nearw & (((h > tall) & (h < 1.5)) | (detw & (h > -tol)))
+            if (
+                segs is not None
+            ):  # the arm over the top: only the obstacles well above it are tested
+                arm = obst_px & (h > p["clear_robot_above_m"])
+                if arm.any():
+                    arm[arm] = self._near_robot(Pw[arm], segs, p["clear_robot_m"])
+                    obst_px &= ~arm
             g = np.zeros(shape, bool)
             ij = np.clip(
                 np.floor((Pw[obst_px][:, :2] - lo) / res).astype(int),
@@ -1599,6 +1620,16 @@ class Odom3DTracker:
                 )
             )
         return out
+
+    @staticmethod
+    def _near_robot(Q, segs, radius):
+        """(N,) bool: the points Q (N, 3) within `radius` of a segment of `segs` (M, 2, 3)."""
+        near = np.zeros(len(Q), bool)
+        for A, B in segs:
+            AB = B - A
+            t = np.clip((Q - A) @ AB / max(float(AB @ AB), 1e-12), 0.0, 1.0)
+            near |= np.linalg.norm(Q - (A + t[:, None] * AB), axis=1) < radius
+        return near
 
     def _facing_up(self, P, ok, where):
         """Of the pixels `where`, those whose surface faces up: the normal from the neighbours 2 px away (central
