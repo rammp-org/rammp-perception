@@ -28,7 +28,7 @@ mask the top's pixels that are not clear, and "table clear" (instance table_<id>
 whole visible top is the union of the two masks; box = the mask's bounding box. A part with no pixels is STATE_OCCLUDED
 with a zero box; with no mask at all label_image is 0x0. See core.Odom3DTracker.table_clear. The robot's own links
 (robot_links, TF odom_frame <- each at the frame's stamp) are not an obstacle in it where they stand well above the
-top: the arm over a table does not mark the top under it. A link without TF leaves the robot in (warned).
+top: the arm over a table does not mark the top under it. A link without TF leaves the robot in (warned once).
 
 Pose source: TF odom_frame <- camera optical frame at each stamp. If the TF tree has no base->camera link (the
 flatbot bags), set camera_extrinsic = [x, y, z, qx, qy, qz, qw] of the optical frame in base_frame (from
@@ -248,6 +248,7 @@ class Odom3dNode(Node):
         self.base_frame = p("base_frame", "base_link")
         # the robot's links, in order along its chain: in table_clear, depth within tracker_params.clear_robot_m of
         # the segments between them (and clear_robot_above_m above the top) is not an obstacle ([] = off)
+        self._robot_warned = False
         self.robot_links = list(
             p(
                 "robot_links",
@@ -391,10 +392,14 @@ class Odom3dNode(Node):
                 except TransformException:
                     tf = self.tf.lookup_transform(self.odom_frame, link, Time())
             except TransformException as e:
-                self.get_logger().warn(
-                    f"table_clear: no TF {self.odom_frame} <- {link} ({e}); the robot is not left out of it",
-                    throttle_duration_sec=30.0,
-                )
+                if (
+                    not self._robot_warned
+                ):  # once: a robot without an arm (flatbot) never has these frames
+                    self.get_logger().warn(
+                        f"table_clear: no TF {self.odom_frame} <- {link} ({e}); the robot is not left out of it "
+                        "(set robot_links: [] if it has no arm)"
+                    )
+                    self._robot_warned = True
                 return ()
             pts.append(matrix_from_tf(tf)[:3, 3])
         pts = np.array(pts)
