@@ -880,6 +880,49 @@ def test_table_clear_leaves_out_what_stands_on_it():
     assert d.min() >= tr.p["clear_margin_m"] - tr.p["clear_cell_m"]
 
 
+def test_table_clear_leaves_out_the_robot_over_the_table():
+    """The arm parked over the desk (an undetected box 40-50 cm above the top, gen_1_5's wrist): odom3d marks the
+    top under it not clear, as anything above the top. Given the arm's links as `robot`, its points are not an
+    obstacle, and the top under it is clear again. Low down (the gripper beside a cup nobody detected) everything
+    still counts: the cup stays an obstacle."""
+    arm = (
+        np.array([2.0, -0.35, DESK_TOP + 0.40]),
+        np.array([2.1, -0.25, DESK_TOP + 0.50]),
+    )
+    tr, (T, D, dets, objs) = _desk_tracker(
+        [DESK2, BOWL, arm, CUP], ["dining table", "bowl", None, None]
+    )
+    links = np.array([[2.05, -0.40, DESK_TOP + 0.45], [2.05, -0.20, DESK_TOP + 0.45]])
+    (without,) = tr.table_clear(T, D, dets)
+    (with_robot,) = tr.table_clear(T, D, dets, robot=[links])
+    from rammp_odom3d.core import transform
+
+    v, u = np.mgrid[0:H, 0:W]
+    z = D / 1000.0
+    P = transform(
+        T,
+        np.stack(
+            [(u - K[0, 2]) * z / K[0, 0], (v - K[1, 2]) * z / K[1, 1], z], -1
+        ).reshape(-1, 3),
+    )
+    xy = P.reshape(H, W, 3)[..., :2]
+    under = (np.abs(xy[..., 0] - 2.05) < 0.07) & (np.abs(xy[..., 1] + 0.30) < 0.07)
+    assert (
+        without["top"] & ~without["clear"] & under
+    ).sum() > 20  # the arm made it not clear
+    assert not (with_robot["top"] & ~with_robot["clear"] & under).any()
+    assert with_robot["clear"].sum() > without["clear"].sum()
+    beside_cup = (np.abs(xy[..., 0] - 1.935) < 0.06) & (
+        np.abs(xy[..., 1] - 0.105) < 0.06
+    )
+    gripper = np.array(
+        [[1.935, -0.05, DESK_TOP + 0.12], [1.935, 0.25, DESK_TOP + 0.12]]
+    )
+    (low,) = tr.table_clear(T, D, dets, robot=[gripper])
+    assert (without["top"] & ~without["clear"] & beside_cup).sum() > 5
+    assert (low["clear"] == without["clear"]).all()
+
+
 def test_a_weak_whole_image_mask_does_not_hide_the_top():
     """A 0.10 "refrigerator" whose mask covers the whole image (bag 2026-12-04_175006) is not on the table: the top
     stays seen and clear. A confident bowl's mask still counts."""
