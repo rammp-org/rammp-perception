@@ -923,6 +923,21 @@ def test_table_clear_leaves_out_the_robot_over_the_table():
     assert (low["clear"] == without["clear"]).all()
 
 
+def test_near_robot_is_the_distance_to_the_nearest_segment():
+    """_near_robot against the plain point-to-segment distance, for points near the segments and far outside the box
+    round them (those it drops before measuring)."""
+    segs = np.array([[[0.0, 0, 0], [0.3, 0, 0.2]], [[0.3, 0, 0.2], [0.3, 0.4, 0.2]]])
+    Q = np.random.default_rng(0).uniform(-1.5, 1.5, (4000, 3))
+
+    def dist(q, a, b):
+        t = np.clip((q - a) @ (b - a) / ((b - a) @ (b - a)), 0, 1)
+        return np.linalg.norm(q - (a + t * (b - a)))
+
+    want = np.array([min(dist(q, a, b) for a, b in segs) < 0.25 for q in Q])
+    assert want.any() and not want.all()
+    assert (Odom3DTracker._near_robot(Q, segs, 0.25) == want).all()
+
+
 def test_a_weak_whole_image_mask_does_not_hide_the_top():
     """A 0.10 "refrigerator" whose mask covers the whole image (bag 2026-12-04_175006) is not on the table: the top
     stays seen and clear. A confident bowl's mask still counts."""
