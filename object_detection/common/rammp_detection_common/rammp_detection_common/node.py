@@ -12,6 +12,9 @@ Ids come from the backend's tracker and stay with an object while it is tracked;
 track gets per-frame ids (1..N, highest score first). instance_id is "<class>_<id>"; mask_id is the id.
 State is always STATE_VISIBLE: a lost object is dropped.
 Headers copy the camera frame's stamp and frame_id.
+
+Optional: a fine-tuned closed-set YOLO on the same frame (yolo_weights; off by default), whose confident detections
+are added to the backend's, one detection per object. See yolo.py.
 """
 
 from __future__ import annotations
@@ -32,6 +35,7 @@ from sensor_msgs.msg import CompressedImage, Image
 from rammp_perception_interfaces.msg import DetectedObject, ObjectDetections
 
 from .classes import ClassMap, Detection, clean
+from .yolo import make_supplement, supplement
 
 _CHANNELS = {
     "rgb8": (3, False),
@@ -139,6 +143,18 @@ class DetectorNode(Node):
 
         self.backend = make_backend(self, self.classes)
         self.get_logger().info(f"backend ready: {self.backend.description}")
+        # off unless yolo_weights is set: then a fine-tuned YOLO's confident detections join the backend's (yolo.py)
+        self.yolo_dedup_iou = float(p("yolo_dedup_iou", 0.5))
+        self.yolo = make_supplement(
+            p("yolo_weights", ""),
+            self.tracking,
+            self.classes,
+            int(p("yolo_imgsz", 640)),
+            p("yolo_sha256", ""),
+            log=self.get_logger().warn,
+        )
+        if self.yolo is not None:
+            self.get_logger().info(f"supplement ready: {self.yolo.description}")
 
         self.latest: Image | None = None
         self.frames_received = 0  # camera frames so far
@@ -212,7 +228,10 @@ class DetectorNode(Node):
             self.get_logger().error(str(e), throttle_duration_sec=10.0)
             return
 
-        dets = clean(self.backend.infer(rgb), self.classes)
+        dets = self.backend.infer(rgb)
+        if self.yolo is not None:
+            dets = supplement(dets, self.yolo.infer(rgb), self.yolo_dedup_iou)
+        dets = clean(dets, self.classes)
         h, w = rgb.shape[:2]
         labels = label_image(dets, h, w)
         self._publish(msg, dets, labels)

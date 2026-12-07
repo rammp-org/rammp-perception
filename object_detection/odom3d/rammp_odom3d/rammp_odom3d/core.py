@@ -13,7 +13,8 @@ Inputs per detector result (update) and per camera frame (render):
   T_odom_cam   4x4, camera optical frame -> odom (z up, z = 0 on the floor)
   depth_mm     HxW uint16 depth registered to color, millimetres (0 = invalid); may be None in render()
   dets         list of dict(kind, score, box[x0,y0,x1,y1], mask HxW bool or callable -> mask)
-               kind: COCO name: refrigerator | tv | microwave | dining table | bowl | cup | wine glass
+               kind: COCO name: refrigerator | tv | microwave | dining table | bowl | cup | wine glass, or
+                     "fork holder" (no COCO class: only a fine-tuned detector reports it)
 
 Tables (table_source "both", the default) come two ways:
   * the counter a confirmed microwave stands on: the horizontal surface under it, found in the depth
@@ -33,6 +34,10 @@ the next detection better than the 3D box projected (median IoU 0.98 vs 0.89), s
 Cups and food containers share one class group, and a food container wins over a cup on it: a box mostly inside a
 food container's box (the detector boxes a bowl's rim again, and calls it a cup too) is that container, and a cup
 track on a container track is merged into the container.
+
+The fork holder (reported only by the optional fine-tuned YOLO supplement) is a group of its own, so it never trades
+ids or labels with a cup or a food container, and it wins over a cup on it: a cup or container box on a holder box at
+the same depth, or one whose 3D centre is inside a confirmed holder track's box, is the holder.
 """
 
 from __future__ import annotations
@@ -52,6 +57,8 @@ GROUP = {
     "bowl": "small",
     "cup": "small",
     "wine glass": "small",
+    # its own group: never merged with, nor relabelled as, a cup or a food container
+    "fork holder": "holder",
 }
 LARGE = ("fridge", "microwave", "table")
 # kind -> published label (rammp classes.yaml). 'tv' is only ever evidence for a fridge.
@@ -63,11 +70,13 @@ KIND_LABEL = {
     "bowl": "food container",
     "cup": "drink cup",
     "wine glass": "drink cup",
+    "fork holder": "fork holder",
 }
 GROUP_LABEL = {
     "fridge": "fridge",
     "microwave": "microwave",
     "table": "table",
+    "holder": "fork holder",
 }  # "small": by vote
 
 DEFAULTS = dict(
@@ -80,13 +89,26 @@ DEFAULTS = dict(
         "table": 0.15,
         "small": 0.25,
         "tv": 0.40,
+        "holder": 0.5,  # only a fine-tuned detector reports it, and only above its own high threshold (0.6)
     },
-    confirm_score={"fridge": 0.5, "microwave": 0.5, "table": 0.3, "small": 0.35},
+    confirm_score={
+        "fridge": 0.5,
+        "microwave": 0.5,
+        "table": 0.3,
+        "small": 0.35,
+        "holder": 0.6,
+    },
     birth_hits=3,
     cut_birth_hits=6,  # a track started from a detection cut by the image side needs this many hits instead
     birth_min_span_s=0.3,
     birth_window_s=1.5,
-    gate_m={"fridge": 0.25, "microwave": 0.2, "table": 0.3, "small": 0.12},
+    gate_m={
+        "fridge": 0.25,
+        "microwave": 0.2,
+        "table": 0.3,
+        "small": 0.12,
+        "holder": 0.12,
+    },
     show_p=0.35,
     dormant_p=0.05,
     decay={
@@ -94,16 +116,32 @@ DEFAULTS = dict(
         "microwave": 0.93,
         "table": 0.95,
         "small": 0.85,
+        # seen only above a high threshold, so missed more often than a cup: decays more slowly
+        "holder": 0.9,
     },  # per missed-while-visible update
     q_pos={
         "fridge": 0.002,
         "microwave": 0.003,
         "table": 0.002,
         "small": 0.02,
+        "holder": 0.02,
     },  # m^2/s random walk
     billboard_alpha=0.5,
-    depth_band={"fridge": 0.6, "microwave": 0.35, "table": 1.0, "small": 0.12},
-    max_size={"fridge": 1.4, "microwave": 0.8, "table": 2.5, "small": 0.45},
+    # the holder: about 0.10 x 0.07 m, its lip ~0.15 m over the table
+    depth_band={
+        "fridge": 0.6,
+        "microwave": 0.35,
+        "table": 1.0,
+        "small": 0.12,
+        "holder": 0.15,
+    },
+    max_size={
+        "fridge": 1.4,
+        "microwave": 0.8,
+        "table": 2.5,
+        "small": 0.45,
+        "holder": 0.4,
+    },
     max_range_m=5.0,
     # small objects: a box at least this much inside another's (smaller over larger) is that object again; the
     # larger box is kept, a food container if either says so (bag cheese-stab-20261205-175030: the bowl's rim, boxed
@@ -591,12 +629,14 @@ class Odom3DTracker:
             ):
                 kept.append(d)
         meas = self._small_containment(
-            self._fridge_wins(
-                [
-                    m
-                    for m in (self._measure(d, depth_mm, T_oc) for d in kept)
-                    if m is not None
-                ]
+            self._holder_wins(
+                self._fridge_wins(
+                    [
+                        m
+                        for m in (self._measure(d, depth_mm, T_oc) for d in kept)
+                        if m is not None
+                    ]
+                )
             )
         )
         # a detector table on the counter under a microwave is that counter (its surface track), never a second table
@@ -613,6 +653,9 @@ class Odom3DTracker:
             m
             for m in meas
             if not (m["group"] == "microwave" and self._on_fridge(m["c"]))
+        ]
+        meas = [
+            m for m in meas if not (m["group"] == "small" and self._on_holder(m["c"]))
         ]
         vis = {tr.id: self._visibility(tr, T_co, depth_mm) for tr in self.tracks}
 
@@ -1006,6 +1049,48 @@ class Odom3DTracker:
             )
         ]
 
+    def _holder_wins(self, meas):
+        """A cup or food container detection on a fork holder detection in the same frame is that holder (a COCO
+        detector calls the holder, or the fork block in it, a cup): its box mostly inside the holder's (small_contain)
+        or the two boxes the same, and the same object by depth as in _same_small_object. A cup in front of or beside
+        the holder stays. No holder detection (the YOLO supplement off): nothing changes."""
+        holders = [m for m in meas if m["group"] == "holder" and m["z"] is not None]
+        if not holders:
+            return meas
+        return [
+            m
+            for m in meas
+            if not (
+                m["group"] == "small"
+                and any(
+                    (
+                        # the cup's box inside the holder's, not the holder inside a larger box (a bowl behind it)
+                        (
+                            containment(m["box"], h["box"]) > self.p["small_contain"]
+                            and _area(m["box"]) <= _area(h["box"])
+                        )
+                        or iou(m["box"], h["box"]) > 0.5
+                    )
+                    and self._same_small_object(m, h)
+                    for h in holders
+                )
+            )
+        ]
+
+    def _on_holder(self, c):
+        """Is a 3D point inside a confirmed, live fork holder track's box, with a 2 cm margin (the box can be as thin as
+        the holder's front face)? A cup standing beside the holder has its centre a cup's radius out: its own object."""
+        if c is None:
+            return False
+        return any(
+            tr.group == "holder"
+            and tr.confirmed
+            and tr.p_exist > 0
+            and tr.lo is not None
+            and _inside3d(c, tr.lo, tr.hi, 0.02)
+            for tr in self.tracks
+        )
+
     def _small_containment(self, meas):
         """Small objects: a box mostly inside a larger one, at the same depth or with its centre inside it in 3D, is that
         object again (a bowl's rim boxed a second time, often as a cup; a glass in a bowl). The larger is kept, and it is a food container if either says so. A box nearer
@@ -1395,7 +1480,10 @@ class Odom3DTracker:
         det_px = np.zeros((H, W), bool)
         for d in dets:
             g = GROUP.get(d["kind"])
-            if g not in ("small", "microwave") or d["score"] < p["birth_score"][g]:
+            if (
+                g not in ("small", "microwave", "holder")
+                or d["score"] < p["birth_score"][g]
+            ):
                 continue
             m = d.get("mask")
             m = m() if callable(m) else m

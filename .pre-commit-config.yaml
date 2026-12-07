@@ -7,7 +7,8 @@ repos:
         exclude: '(\.md$|\.markdown$)'
       - id: end-of-file-fixer
       - id: check-added-large-files
-        exclude: '\.(dae|stl|obj|ply|fbx)$'
+        # .pt: the YOLO supplement's weights in object_detection/models (provenance and SHA-256 in its README)
+        exclude: '\.(dae|stl|obj|ply|fbx|pt)$'
       - id: check-yaml
       - id: check-xml
       - id: pretty-format-json

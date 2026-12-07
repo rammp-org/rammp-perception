@@ -4,18 +4,26 @@
 #     confident ones, ByteTrack-style). On the flatbot bags, 0.10 instead of 0.25 removed the last id switch.
 #   * "tv": COCO RF-DETR calls the black bench fridge "tv" from some angles. odom3d uses a tv only as evidence
 #     for a fridge-shaped, floor-standing object (never as a tv), so this label never reaches consumers.
+#   * `yolo` names and "fork holder": used only by the optional fine-tuned YOLO supplement (yolo_weights, off by
+#     default; rammp_detection_common/yolo.py). `yolo` lists the model's class names reported as the label, and
+#     yolo_min_score is the YOLO score the label needs (high: a wrong track is worse than a missing one). "fork holder"
+#     has no prompts and no COCO class, so with the supplement off no detector reports it and nothing changes.
 # Run the segmenter with classes_file pointing here and tracking: false; see docs/interface.md, "odom3d tracker".
 
 default_min_score: 0.10
+# Conservative until the fine-tuned model's precision/recall on held-out scene-camera frames sets them.
+default_yolo_min_score: 0.6
 
 classes:
   - label: food container
     prompts: [bowl, food container, plastic food container, tupperware, lunch box]
     coco: [bowl]
+    yolo: [food_container]
 
   - label: drink cup
     prompts: [cup, mug, drink cup, glass]
     coco: [cup, wine glass]
+    yolo: [cup]
 
   - label: fridge
     prompts: [refrigerator, fridge]
@@ -33,3 +41,8 @@ classes:
     prompts: [tv]
     coco: [tv]
     min_score: 0.30
+
+  # Last, so the overlay colours of the classes above do not change.
+  - label: fork holder
+    prompts: []
+    yolo: [fork_holder]
