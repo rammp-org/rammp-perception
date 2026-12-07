@@ -352,6 +352,12 @@ class Odom3DTracker:
     def __init__(self, K, width, height, params: dict | None = None):
         self.K = np.asarray(K, dtype=np.float64).reshape(3, 3)
         self.W, self.H = int(width), int(height)
+        # each pixel's ray (x/z, y/z), for table_clear, which lifts the whole depth frame
+        v, u = np.mgrid[0 : self.H, 0 : self.W]
+        self.rays = (
+            (u - self.K[0, 2]) / self.K[0, 0],
+            (v - self.K[1, 2]) / self.K[1, 1],
+        )
         self.p = {
             k: (dict(v) if isinstance(v, dict) else v) for k, v in DEFAULTS.items()
         }
@@ -1386,18 +1392,15 @@ class Odom3DTracker:
             return []
         T_oc = np.asarray(T_odom_cam, dtype=np.float64)
         H, W = depth_mm.shape
-        v, u = np.mgrid[0:H, 0:W]
         z = depth_mm.astype(np.float64) / 1000.0
         ok = (z > 0.2) & (z < p["max_range_m"])
-        Pc = np.stack(
-            [
-                (u - self.K[0, 2]) * z / self.K[0, 0],
-                (v - self.K[1, 2]) * z / self.K[1, 1],
-                z,
-            ],
-            -1,
+        # the points in the camera (xc, yc, z) and in odom (X, Y, Z), a plane per coordinate: an (H, W, 3) array and
+        # numpy's norm/cross on it cost several times as much
+        xc, yc = self.rays[0] * z, self.rays[1] * z
+        X, Y, Z = (
+            T_oc[k, 0] * xc + T_oc[k, 1] * yc + T_oc[k, 2] * z + T_oc[k, 3]
+            for k in range(3)
         )
-        P = Pc @ T_oc[:3, :3].T + T_oc[:3, 3]
         segs = (
             np.asarray(robot, dtype=np.float64)
             if len(robot) and p["clear_robot_m"] > 0
@@ -1431,14 +1434,8 @@ class Odom3DTracker:
             hi = lo + np.array(shape) * res
             # the pixels over the table's footprint (plus the margin), and the image window round them: the work below
             # runs on that window only
-            near = (
-                ok
-                & (P[..., 0] > lo[0])
-                & (P[..., 1] > lo[1])
-                & (P[..., 0] < hi[0])
-                & (P[..., 1] < hi[1])
-            )
-            near &= np.abs(P[..., 2] - top_z) < 1.5
+            near = ok & (X > lo[0]) & (Y > lo[1]) & (X < hi[0]) & (Y < hi[1])
+            near &= np.abs(Z - top_z) < 1.5
             if not near.any():
                 continue
             ys, xs = np.nonzero(near.any(1))[0], np.nonzero(near.any(0))[0]
@@ -1449,20 +1446,20 @@ class Odom3DTracker:
                 min(xs[-1] + 3, W),
             )
             w = (slice(r0, r1), slice(c0, c1))
-            Pw, okw, nearw, detw = P[w], ok[w], near[w], det_px[w]
-            rng = np.linalg.norm(Pc[w], axis=-1)
+            Xw, Yw, Zw, okw, nearw, detw = X[w], Y[w], Z[w], ok[w], near[w], det_px[w]
+            rng = np.sqrt(xc[w] ** 2 + yc[w] ** 2 + z[w] ** 2)
             tol = (
                 p["clear_tol_m"]
                 + p["clear_tol_growth"]
                 * np.clip(rng - p["clear_tol_from_m"], 0, None) ** 2
             )
             tol = np.minimum(tol, p["clear_tol_max_m"])
-            h = Pw[..., 2] - top_z
+            h = Zw - top_z
             cand = (
                 nearw & (np.abs(h) < tol) & ~detw
             )  # a detected object's base is the object, not the top
-            cand[cand] = self._footprint(tr, Pw[..., 0][cand], Pw[..., 1][cand])
-            top = cand & self._facing_up(Pw, okw, cand)
+            cand[cand] = self._footprint(tr, Xw[cand], Yw[cand])
+            top = cand & self._facing_up(Xw, Yw, Zw, okw, cand)
             if not top.any():
                 continue
             tall = np.maximum(p["clear_obstacle_m"], 1.5 * tol)
@@ -1472,11 +1469,17 @@ class Odom3DTracker:
             ):  # the arm over the top: only the obstacles well above it are tested
                 arm = obst_px & (h > p["clear_robot_above_m"])
                 if arm.any():
-                    arm[arm] = self._near_robot(Pw[arm], segs, p["clear_robot_m"])
+                    arm[arm] = self._near_robot(
+                        np.stack([Xw[arm], Yw[arm], Zw[arm]], 1),
+                        segs,
+                        p["clear_robot_m"],
+                    )
                     obst_px &= ~arm
             g = np.zeros(shape, bool)
             ij = np.clip(
-                np.floor((Pw[obst_px][:, :2] - lo) / res).astype(int),
+                np.floor((np.stack([Xw[obst_px], Yw[obst_px]], 1) - lo) / res).astype(
+                    int
+                ),
                 0,
                 np.array(shape) - 1,
             )
@@ -1512,7 +1515,7 @@ class Odom3DTracker:
                 yy, xx = np.mgrid[-r : r + 1, -r : r + 1]
                 g = binary_dilation(g, yy * yy + xx * xx <= r * r)
             ij = np.clip(
-                np.floor((Pw[top][:, :2] - lo) / res).astype(int),
+                np.floor((np.stack([Xw[top], Yw[top]], 1) - lo) / res).astype(int),
                 0,
                 np.array(shape) - 1,
             )
@@ -1537,27 +1540,35 @@ class Odom3DTracker:
     def _near_robot(Q, segs, radius):
         """(N,) bool: the points Q (N, 3) within `radius` of a segment of `segs` (M, 2, 3)."""
         near = np.zeros(len(Q), bool)
+        # only a point in the box round all the segments can be near one: most tall points over a table are not the
+        # robot's (a wall, a shelf), and are dropped here
+        ends = segs.reshape(-1, 3)
+        box = np.flatnonzero(
+            ((Q > ends.min(0) - radius) & (Q < ends.max(0) + radius)).all(1)
+        )
+        Q, hit = Q[box], np.zeros(len(box), bool)
         for A, B in segs:
             AB = B - A
-            t = np.clip((Q - A) @ AB / max(float(AB @ AB), 1e-12), 0.0, 1.0)
-            near |= np.linalg.norm(Q - (A + t[:, None] * AB), axis=1) < radius
+            d = Q - A
+            t = np.clip(d @ AB / max(float(AB @ AB), 1e-12), 0.0, 1.0)
+            d -= t[:, None] * AB
+            hit |= np.einsum("ij,ij->i", d, d) < radius * radius
+        near[box] = hit
         return near
 
-    def _facing_up(self, P, ok, where):
+    def _facing_up(self, X, Y, Z, ok, where):
         """Of the pixels `where`, those whose surface faces up: the normal from the neighbours 2 px away (central
         differences, odom) within acos(clear_min_up) of vertical. Border pixels are not."""
         H, W = where.shape
         out = np.zeros((H, W), bool)
         if H < 5 or W < 5:
             return out
-        dx = P[2:-2, 4:] - P[2:-2, :-4]
-        dy = P[4:, 2:-2] - P[:-4, 2:-2]
-        n = np.cross(dx, dy)
-        nn = np.linalg.norm(n, axis=-1)
+        ax, ay, az = (C[2:-2, 4:] - C[2:-2, :-4] for C in (X, Y, Z))
+        bx, by, bz = (C[4:, 2:-2] - C[:-4, 2:-2] for C in (X, Y, Z))
+        nz = ax * by - ay * bx  # the normal a x b: its z, and its length squared
+        nn = (ay * bz - az * by) ** 2 + (az * bx - ax * bz) ** 2 + nz**2
         good = ok[2:-2, 4:] & ok[2:-2, :-4] & ok[4:, 2:-2] & ok[:-4, 2:-2] & (nn > 0)
-        out[2:-2, 2:-2] = good & (
-            np.abs(n[..., 2]) >= self.p["clear_min_up"] * np.maximum(nn, 1e-12)
-        )
+        out[2:-2, 2:-2] = good & (nz**2 >= self.p["clear_min_up"] ** 2 * nn)
         return out & where
 
     def _footprint(self, tr, x, y):
