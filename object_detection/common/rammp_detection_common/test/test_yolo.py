@@ -82,9 +82,9 @@ def test_repo_yolo_thresholds_are_conservative_and_leave_the_primary_ones_alone(
         "fork_holder": "fork holder",
     }
     assert {lb: TRACKING.yolo_min_score(lb) for lb in TRACKING.yolo_min_scores} == {
-        "food container": 0.6,
-        "drink cup": 0.6,
-        "fork holder": 0.6,
+        "food container": 0.75,
+        "drink cup": 0.70,
+        "fork holder": 0.75,
     }
 
 
@@ -154,7 +154,7 @@ def test_one_object_seen_by_both_is_reported_once_as_the_yolo_saw_it():
 
 def test_objects_only_one_detector_sees_are_all_kept():
     primary = [det("food container", 0.5, [200, 200, 300, 260])]
-    extra = yolo([(1, 0.7, [400, 150, 440, 210])])
+    extra = yolo([(1, 0.8, [400, 150, 440, 210])])
     out = clean(supplement(primary, extra, 0.5), TRACKING)
     assert sorted(d.label for d in out) == ["food container", "fork holder"]
 

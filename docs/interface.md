@@ -90,7 +90,8 @@ configuration, and refuses to start otherwise. The rfdetr image has Ultralytics 
 | `yolo_dedup_iou` | `0.5`   | a segmenter detection overlapping a YOLO one by this IoU is that object                  |
 
 In the class list each label names the model's classes it takes (`yolo`) and the YOLO score it needs
-(`yolo_min_score`, default `default_yolo_min_score`, 0.6). Any other class the model has is dropped. Where both
+(`yolo_min_score`, default `default_yolo_min_score`, 0.6; the shipped model's are 0.70 to 0.75, chosen on its
+validation frames). Any other class the model has is dropped. Where both
 models box one object (IoU at least `yolo_dedup_iou`, whatever the two labels), only the YOLO detection is kept:
 otherwise the segmenter calling the fork holder a cup would start a drink cup track on it.
 
@@ -276,7 +277,7 @@ standing apart from the bowl keeps its own track and label.
 trades an id or a label with a cup or a food container. It wins over a cup on it: a cup or food container box mostly
 inside a holder box of the same frame and at the same depth, or a cup detection whose 3D centre is inside a confirmed
 holder track's box (2 cm margin), is the holder. A cup standing beside the holder stays a cup. Its thresholds
-(`birth_score`, `confirm_score` 0.6, `decay` 0.9) assume the supplement's own 0.6 cut-off. Its pixels count as
+(`birth_score`, `confirm_score` 0.6, `decay` 0.9) assume the supplement's own cut-off (0.75 for the holder). Its pixels count as
 something on the table in `/perception/table_clear`.
 
 **The clear part of each table** is published on `/perception/table_clear` (`ObjectDetections`), once per detection
