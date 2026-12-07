@@ -12,7 +12,13 @@ from rammp_detection_common.yolo import make_supplement, supplement, yolo_detect
 CONFIG = Path(__file__).resolve().parents[3] / "config"
 TRACKING = ClassMap.load(str(CONFIG / "classes_tracking.yaml"))
 # the class names of the model being trained (its dataset's names)
-NAMES = {0: "fork_opening", 1: "fork_holder", 2: "cup_handle", 3: "cup", 4: "food_container"}
+NAMES = {
+    0: "fork_opening",
+    1: "fork_holder",
+    2: "cup_handle",
+    3: "cup",
+    4: "food_container",
+}
 
 
 def det(label, score, box):
@@ -63,7 +69,10 @@ def test_each_label_needs_its_own_yolo_threshold():
         ],
         classes,
     )
-    assert [(d.label, d.score) for d in out] == [("fork holder", 0.6), ("drink cup", 0.81)]
+    assert [(d.label, d.score) for d in out] == [
+        ("fork holder", 0.6),
+        ("drink cup", 0.81),
+    ]
 
 
 def test_repo_yolo_thresholds_are_conservative_and_leave_the_primary_ones_alone():
@@ -82,8 +91,17 @@ def test_repo_yolo_thresholds_are_conservative_and_leave_the_primary_ones_alone(
 def test_with_the_supplement_off_the_class_list_is_what_it_was():
     """The fork holder has no prompt and no COCO class: YOLOE's engine (built from the prompts) and RF-DETR's COCO map
     are unchanged, and so is every threshold the primary uses."""
-    assert TRACKING.labels[:-1] == ["food container", "drink cup", "fridge", "microwave", "table", "tv"]
-    assert TRACKING.labels[-1] == "fork holder"  # last: the other classes keep their overlay colours
+    assert TRACKING.labels[:-1] == [
+        "food container",
+        "drink cup",
+        "fridge",
+        "microwave",
+        "table",
+        "tv",
+    ]
+    assert (
+        TRACKING.labels[-1] == "fork holder"
+    )  # last: the other classes keep their overlay colours
     assert "fork holder" not in TRACKING.prompt_to_label.values()
     assert "fork holder" not in TRACKING.coco_to_label.values()
     assert TRACKING.prompts == [
@@ -110,7 +128,9 @@ def test_on_needs_tracking_off_and_yolo_names():
 def test_one_object_seen_by_both_is_reported_once_as_the_yolo_saw_it():
     primary = [
         det("drink cup", 0.3, [100, 100, 140, 160]),  # the cup, from RF-DETR
-        det("drink cup", 0.2, [300, 120, 330, 170]),  # the holder, which RF-DETR calls a cup
+        det(
+            "drink cup", 0.2, [300, 120, 330, 170]
+        ),  # the holder, which RF-DETR calls a cup
         det("table", 0.4, [0, 150, 640, 400]),
     ]
     extra = yolo(
@@ -125,7 +145,11 @@ def test_one_object_seen_by_both_is_reported_once_as_the_yolo_saw_it():
         ("fork holder", 0.8),
         ("table", 0.4),
     ]
-    assert sorted(d.id for d in out) == [1, 2, 3]  # one mask id each, numbered per frame
+    assert sorted(d.id for d in out) == [
+        1,
+        2,
+        3,
+    ]  # one mask id each, numbered per frame
 
 
 def test_objects_only_one_detector_sees_are_all_kept():

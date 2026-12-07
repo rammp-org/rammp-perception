@@ -65,9 +65,7 @@ def supplement(
 ) -> list[Detection]:
     """The primary's detections and the YOLO's, one per object: a primary detection overlapping any YOLO one by IoU
     >= iou is dropped, whatever either's label. Returns the primary survivors, then the YOLO's."""
-    kept = [
-        d for d in primary if not any(box_iou(d.box, e.box) >= iou for e in extra)
-    ]
+    kept = [d for d in primary if not any(box_iou(d.box, e.box) >= iou for e in extra)]
     for d in extra:
         d.id = 0  # numbered with the rest of the frame by clean()
     return kept + list(extra)
@@ -103,7 +101,11 @@ class YoloSupplement:
         self.classes, self.imgsz = classes, int(imgsz)
         self.model = YOLO(weights)
         names = dict(self.model.names)
-        mapped = {n: classes.yolo_to_label[n] for n in names.values() if n in classes.yolo_to_label}
+        mapped = {
+            n: classes.yolo_to_label[n]
+            for n in names.values()
+            if n in classes.yolo_to_label
+        }
         if not mapped:
             raise ValueError(
                 f"{weights} has classes {sorted(names.values())}, none of them a `yolo` name in the class list "
@@ -114,7 +116,10 @@ class YoloSupplement:
             log(f"YOLO supplement: the class list's {missing} are not in {weights}")
         self.conf = min(classes.yolo_min_score(lb) for lb in mapped.values())
         self.model.predict(
-            np.zeros((400, 640, 3), np.uint8), imgsz=self.imgsz, quantize=16, verbose=False
+            np.zeros((400, 640, 3), np.uint8),
+            imgsz=self.imgsz,
+            quantize=16,
+            verbose=False,
         )  # warm up
         self.description = (
             f"YOLO supplement {weights} ({self.model.task}, {self.imgsz}px, FP16): "
