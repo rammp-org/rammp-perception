@@ -2,12 +2,13 @@
 
 Object segmentation for RAMMP, as ROS 2 nodes in Docker images run by sheppy:
 
-| Image                                       | Role                                          | Runs on                                |
-| ------------------------------------------- | --------------------------------------------- | -------------------------------------- |
-| `ghcr.io/rammp-org/rammp-perception/yoloe`  | always-on scene segmenter, YOLOE              | GPU, or a DLA core with `device: dla0` |
-| `ghcr.io/rammp-org/rammp-perception/rfdetr` | always-on scene segmenter, RF-DETR-Seg (COCO) | GPU                                    |
-| `ghcr.io/rammp-org/rammp-perception/sam3`   | on-demand expert detection and tracking, SAM3 | GPU                                    |
-| `ghcr.io/rammp-org/rammp-perception/odom3d` | stable object ids from depth and odometry     | CPU                                    |
+| Image                                              | Role                                                                       | Runs on                                |
+| -------------------------------------------------- | -------------------------------------------------------------------------- | -------------------------------------- |
+| `ghcr.io/rammp-org/rammp-perception/yoloe`         | always-on scene segmenter, YOLOE                                           | GPU, or a DLA core with `device: dla0` |
+| `ghcr.io/rammp-org/rammp-perception/rfdetr`        | always-on scene segmenter, RF-DETR-Seg (COCO)                              | GPU                                    |
+| `ghcr.io/rammp-org/rammp-perception/sam3`          | on-demand expert detection and tracking, SAM3                              | GPU                                    |
+| `ghcr.io/rammp-org/rammp-perception/odom3d`        | stable object ids from depth and odometry                                  | CPU                                    |
+| `ghcr.io/rammp-org/rammp-perception/fisheye_depth` | metric depth, obstacle clearance and a surround view from the six fisheyes | GPU                                    |
 
 Every detector publishes one detection message, `rammp_perception_interfaces/ObjectDetections`: the objects
 (`instance_id` like `microwave_2`, stable while tracked, class, score, box) plus one mono16 label image of
@@ -40,6 +41,7 @@ object_detection/
   rfdetr/                        rammp_rfdetr package and Dockerfile
   sam3/                          rammp_sam3 package, Dockerfile and default parameters
   odom3d/                        rammp_odom3d package and Dockerfile: world-anchored tracking for stable ids
+  fisheye_depth/                 rammp_fisheye_depth package, Dockerfile and scripts: depth around the chair
 interfaces/                      staging for an unreleased rammp_perception_interfaces (gitignored)
 rammp-alternative.*.yaml         sheppy alternatives for rammp-deployments
 ```
