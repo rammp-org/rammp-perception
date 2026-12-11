@@ -107,6 +107,10 @@ off by default (`lease_enabled: false`): `lease_s` is ignored and `/perception/s
 `lease_enabled: true`, a session ends `lease_s` after the last start or renew, so a client that crashes cannot leave
 the GPU busy.
 
+The node subscribes to a camera only while it needs it: on the first request that names it, and until
+`image_idle_s` (10 s) after the last request, or for as long as a tracking session is on it. The first request
+on a dropped camera waits for the new subscription's first frame.
+
 Detection runs the full model at 1008 px. Tracking runs at 336 px, seeded with the detector's masks. Measured
 through ROS on abra with TensorRT encoders and a 1280x720 camera:
 

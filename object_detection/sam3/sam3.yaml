@@ -25,6 +25,9 @@
     # Cap on tracked frames per second, to leave GPU time for the planner.
     max_tracking_rate_hz: 15.0
     frame_timeout_s: 2.0
+    # A camera is subscribed only while a request or a tracking session needs it: it is dropped once no request has
+    # used it for this long and no session is on it. The first request after that waits for a new frame.
+    image_idle_s: 10.0
     status_rate_hz: 2.0
     publish_overlay: false
     # false: a tracking session runs until StopTracking or a new StartTracking; lease_s is ignored and
