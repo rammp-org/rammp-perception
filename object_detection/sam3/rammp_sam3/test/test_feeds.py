@@ -14,9 +14,11 @@ class FakeSub:
         self.topic, self.put, self.fail, self.destroyed = topic, put, fail, False
 
     def destroy(self):
-        self.destroyed = True
-        if self.fail:
+        if (
+            self.fail
+        ):  # fails before anything is torn down: the subscription stays alive
             raise RuntimeError("teardown failed")
+        self.destroyed = True
 
 
 class Camera:
@@ -145,7 +147,7 @@ def test_a_teardown_error_does_not_leave_the_other_subscriptions_alive():
     for t in ("/a", "/b", "/c"):
         wait_with_frame(f, cam, t)
     assert sorted(f.reap()) == ["/a", "/b", "/c"]
-    assert all(s.destroyed for s in cam.subs)
+    assert [s.topic for s in cam.live()] == ["/b"]  # only the one that failed
     assert len(f._logger.errors) == 1 and "/b" in f._logger.errors[0]
     # The failed feed is forgotten: the next use makes a new subscription.
     wait_with_frame(f, cam, "/b")
