@@ -10,6 +10,7 @@ Topics:
   ~/object_detections ObjectDetections every tracked frame (and each detection that seeds or re-seeds a session)
   ~/status            TrackingStatus  at status_rate_hz, always
   ~/overlay           sensor_msgs/Image (rgb8) masks drawn on the frame, only when publish_overlay is true
+A camera's image topic is subscribed only while a request or a tracking session uses it (feeds.py).
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import rclpy
-from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, qos_profile_sensor_data
@@ -39,6 +40,8 @@ from rammp_perception_interfaces.srv import (
     StopTracking,
 )
 
+from .feeds import Feeds
+from .gated import GatedSubscription
 from .masks import Detection, assign_ids, label_image
 
 _CHANNELS = {
@@ -80,55 +83,6 @@ class Frame:
         return self._rgb
 
 
-class FrameHub:
-    """Latest frame per image topic. Subscribes to a topic the first time anyone asks for it."""
-
-    def __init__(self, node: Node, group):
-        self.node, self.group = node, group
-        self.frames: dict[str, Frame] = {}
-        self.subs = {}
-        self.cv = threading.Condition()
-
-    def _ensure(self, topic: str) -> None:
-        with self.cv:
-            if topic in self.subs:
-                return
-            self.subs[topic] = self.node.create_subscription(
-                Image,
-                topic,
-                lambda m, t=topic: self._on_image(t, m),
-                qos_profile_sensor_data,
-                callback_group=self.group,
-            )
-            self.node.get_logger().info(f"subscribed to {topic}")
-
-    def _on_image(self, topic: str, msg: Image) -> None:
-        if msg.encoding not in _CHANNELS:
-            self.node.get_logger().error(
-                f"{topic}: unsupported image encoding {msg.encoding!r}; expected one of "
-                f"{sorted(_CHANNELS)}",
-                throttle_duration_sec=10.0,
-            )
-            return
-        with self.cv:
-            self.frames[topic] = Frame(msg, time.monotonic())
-            self.cv.notify_all()
-
-    def wait(self, topic: str, newer_than: float, timeout: float) -> Frame | None:
-        """The first frame on `topic` received after `newer_than` (monotonic seconds), or None on timeout."""
-        self._ensure(topic)
-        deadline = time.monotonic() + timeout
-        with self.cv:
-            while True:
-                f = self.frames.get(topic)
-                if f is not None and f.received > newer_than:
-                    return f
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    return None
-                self.cv.wait(left)
-
-
 @dataclass
 class Session:
     id: int
@@ -164,6 +118,8 @@ class Sam3Node(Node):
         self.default_max_objects = p("max_objects", 10).value
         self.max_rate = p("max_tracking_rate_hz", 15.0).value
         self.frame_timeout = p("frame_timeout_s", 2.0).value
+        # A camera no request has used for this long, and no tracking session is on, is unsubscribed.
+        image_idle_s = p("image_idle_s", 10.0).value
         status_rate = p("status_rate_hz", 2.0).value
         self.publish_overlay = p("publish_overlay", False).value
         # false: a session runs until StopTracking or a new StartTracking, and lease_s is ignored.
@@ -194,7 +150,7 @@ class Sam3Node(Node):
         self.session: Session | None = None
         self.next_session_id = 1
 
-        self.frames = FrameHub(self, ReentrantCallbackGroup())
+        self.frames = Feeds(self._subscribe_image, image_idle_s, self.get_logger())
         services = MutuallyExclusiveCallbackGroup()
         self.pub_detections = self.create_publisher(
             ObjectDetections, "~/object_detections", QoSProfile(depth=2)
@@ -228,11 +184,34 @@ class Sam3Node(Node):
             self.publish_status,
             callback_group=MutuallyExclusiveCallbackGroup(),
         )
-        self.frames._ensure(self.default_topic)
+        self.create_timer(
+            1.0, self._reap_images, callback_group=MutuallyExclusiveCallbackGroup()
+        )
         self.stopping = threading.Event()
         self.worker = threading.Thread(target=self.track_loop, daemon=True)
         self.worker.start()
         self.get_logger().info("ready")
+
+    # ---- images ------------------------------------------------------------------------------------------
+    def _subscribe_image(self, topic: str, put) -> GatedSubscription:
+        def on_image(msg: Image) -> None:
+            if msg.encoding not in _CHANNELS:
+                self.get_logger().error(
+                    f"{topic}: unsupported image encoding {msg.encoding!r}; expected one of "
+                    f"{sorted(_CHANNELS)}",
+                    throttle_duration_sec=10.0,
+                )
+                return
+            put(Frame(msg, time.monotonic()))
+
+        sub = GatedSubscription(self, Image, topic, on_image, qos_profile_sensor_data)
+        self.get_logger().info(f"subscribed to {topic}")
+        return sub
+
+    def _reap_images(self) -> None:
+        with self.session_lock:
+            s = self.session
+        self.frames.reap(keep={s.topic} if s is not None else ())
 
     # ---- messages ----------------------------------------------------------------------------------------
     @staticmethod
